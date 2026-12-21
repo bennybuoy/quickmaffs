@@ -1434,7 +1434,10 @@ def run_multiome_peak_gene_cr2(
     M, N_atac, atac_kind = _extract_matrix_shape(atac_counts, "atac_counts")
     if N_rna != N_atac:
         raise ValueError(
-            f"Paired multiome counts must have equal cell counts, got N_rna={N_rna} vs N_atac={N_atac}."
+            f"Paired multiome counts must have equal cell counts (columns), got "
+            f"N_rna={N_rna} (shape=({G}, {N_rna})) vs N_atac={N_atac} (shape=({M}, {N_atac})). "
+            "Low-level run_multiome_peak_gene_cr2 expects gene/peak-by-cell (features, cells) "
+            "matrices; transpose cell-by-feature CSR via .T.tocsr()."
         )
     N_cells = N_rna
     if N_cells < 1:
@@ -2032,12 +2035,23 @@ def run_multiome_peak_gene_cr2(
                                         bg_inflation_sd[k_i] = zsd
                                         z_obs_k = obs_z_map[k_i]
                                         if math.isfinite(z_obs_k) and math.isfinite(zsd):
-                                            # Exact finite-B prediction-interval standardization + Student-t_{B-1}
+                                            # Exact finite-B prediction-interval standardization + Student-t_{B-1}.
+                                            # Conservative intersection-union excess above trans background mean zm:
+                                            # penalizes same-sign background bias without ever inflating |z| when
+                                            # z_obs and zm have opposite signs, and floors p_trans_z_cal >= p_cr2.
                                             pred_scale = max(zsd, 1.0) * math.sqrt(1.0 + 1.0 / float(b_z))
-                                            z_cal = (z_obs_k - zm) / pred_scale
+                                            if z_obs_k * zm > 0.0:
+                                                z_excess = (z_obs_k - zm) if abs(z_obs_k) > abs(zm) else 0.0
+                                            else:
+                                                z_excess = z_obs_k
+                                            z_cal = z_excess / pred_scale
                                             bg_z_calibrated[k_i] = z_cal
-                                            p_trans_z_cal[k_i] = float(
+                                            p_cal_raw = float(
                                                 min(1.0, max(0.0, t_sf_two_sided(abs(z_cal), float(b_z - 1))))
+                                            )
+                                            p_cr2_k = float(p_cr2[k_i])
+                                            p_trans_z_cal[k_i] = (
+                                                max(p_cal_raw, p_cr2_k) if math.isfinite(p_cr2_k) else p_cal_raw
                                             )
 
                             q_trans_bh = bh_adjust(p_trans_emp)

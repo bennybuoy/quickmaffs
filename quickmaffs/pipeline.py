@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 import math
+import warnings
 
 import numpy as np
 
@@ -383,7 +384,22 @@ def _run_hodge_stage_b_for_contrast(
     var_stage_a_nat = (var_stage_a_cu * s_pre) * s_pre
     sd_a_nat = math.sqrt(var_stage_a_cu) * s_pre
     gamma_hodge_log2 = float(max(sd_a_nat, sd_b_nat) / ln2)
+    gamma_scale_in = float(gamma_scale_eff)
     gamma_scale_eff = float(np.hypot(gamma_scale_eff, gamma_hodge_log2))
+    if (
+        isinstance(stage_b, Mapping)
+        and bool(stage_b.get("modal_ambiguous", False))
+        and gamma_scale_eff > gamma_scale_in + 1e-6
+    ):
+        warnings.warn(
+            f"norm_method='hodge' detected modal ambiguity in contrast shift estimation "
+            f"(n_modes={stage_b.get('n_modes')}, pi0={float(stage_b.get('pi0', float('nan'))):.3f}) "
+            f"and widened gamma_scale_effective from {gamma_scale_in:.4f} to {gamma_scale_eff:.4f} log2 "
+            f"(inspect res['hodge_gauge']['stage_b']; compare with norm_method='unbiased' if comparing "
+            f"two distinct cell types where most genes change).",
+            UserWarning,
+            stacklevel=3,
+        )
     hodge_diag: dict[str, object] = {
         "pair_pi0_median": float(hodge_info["pair_pi0_median"]),
         "pair_asym_median": float(hodge_info["pair_asym_median"]),

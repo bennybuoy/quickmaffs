@@ -35,6 +35,8 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "meta_analyze_cohorts": (".cross_cohort", "meta_analyze_cohorts"),
     "run_tmt_plex_proteomics": (".cross_cohort", "run_tmt_plex_proteomics"),
     # Sparse CSR Single-Cell & Pseudobulk CR2 + Ambient Audit + Streaming
+    "SparseCSC": (".singlecell", "SparseCSC"),
+    "SparseCSR": (".singlecell", "SparseCSR"),
     "active_sparse_backend_path": (".singlecell", "active_sparse_backend_path"),
     "aggregate_pseudobulk": (".singlecell", "aggregate_pseudobulk"),
     "audit_ambient_rna_leak": (".singlecell", "audit_ambient_rna_leak"),
@@ -59,6 +61,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     # Zero-Inflated / MNAR CR2 Hurdle
     "run_hurdle_cr2": (".hurdle", "run_hurdle_cr2"),
     # Spatial Transcriptomics CR2, Matern Spectral 1-df/Multi-df, Partial Conjunction & L-R Niche
+    "audit_spatial_negative_controls": (".spatial", "audit_spatial_negative_controls"),
     "build_lr_product_matern32_spectral_basis": (".spatial", "build_lr_product_matern32_spectral_basis"),
     "build_matern32_spectral_basis": (".spatial", "build_matern32_spectral_basis"),
     "build_paracrine_ring_operator": (".spatial", "build_paracrine_ring_operator"),
@@ -74,6 +77,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "run_spatial_gradient_cr2": (".spatial", "run_spatial_gradient_cr2"),
     "run_spatial_lr_niche_cr2": (".spatial", "run_spatial_lr_niche_cr2"),
     "run_spatial_multidf_spectral_cr2": (".spatial", "run_spatial_multidf_spectral_cr2"),
+    "summarize_spatial_border_peaks": (".spatial", "summarize_spatial_border_peaks"),
     # CRISPR / Perturb-seq Guide-Clustered CR2 (v3 & Causal v4)
     "generate_perturb_feature_receipt": (".perturb", "generate_perturb_feature_receipt"),
     "run_perturb_cr2": (".perturb", "run_perturb_cr2"),

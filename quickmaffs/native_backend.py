@@ -21,7 +21,12 @@ def _resolve_library(backend: str, native_path: Path | None) -> Path | None:
 
 @lru_cache(maxsize=1)
 def _find_library_path() -> Path | None:
-    return find_native_library("libquickmaffs_core.so", env_var="QUICKMAFFS_CORE_SO")
+    return find_native_library(
+        "libquickmaffs_core.so",
+        env_var="QUICKMAFFS_CORE_SO",
+        required_symbol="quickmaffs_fit_huber_nb_f64",
+        verify_load=True,
+    )
 
 
 def active_backend_path(backend: str = "native") -> str | None:

@@ -1592,7 +1592,8 @@ def mode_center_log2(
         if col_f.size > 0:
             sample_med[j] = float(np.median(col_f))
 
-    M_pre = np.where(fink, Mk - sample_med[None, :], np.nan)
+    with np.errstate(invalid="ignore"):
+        M_pre = np.where(fink, Mk - sample_med[None, :], np.nan)
     n_obs_k = np.sum(fink, axis=1)
     ref = np.sum(np.where(fink, M_pre, 0.0), axis=1) / n_obs_k
 
@@ -1611,7 +1612,8 @@ def mode_center_log2(
     else:
         shifts = np.zeros(N, dtype=np.float64)
 
-    M_norm = M - shifts[None, :]
+    with np.errstate(invalid="ignore"):
+        M_norm = M - shifts[None, :]
     return (M_norm, shifts) if return_shifts else M_norm
 
 

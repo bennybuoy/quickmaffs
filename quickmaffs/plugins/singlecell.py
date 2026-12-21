@@ -212,7 +212,7 @@ def _is_sparse_like(obj: Any) -> bool:
     )
 
 
-class _SimpleCSC:
+class SparseCSC:
     """Minimal pure-NumPy CSC container supporting column slicing and CSR conversion (zero SciPy)."""
 
     __slots__ = ("data", "indices", "indptr", "shape", "dtype")
@@ -223,6 +223,27 @@ class _SimpleCSC:
         self.indices = np.asarray(indices)
         self.indptr = np.asarray(indptr, dtype=np.int64)
         self.shape = (int(shape[0]), int(shape[1]))
+        if self.shape[0] < 0 or self.shape[1] < 0:
+            raise ValueError(f"SparseCSC shape must be non-negative, got {self.shape}.")
+        if self.indptr.ndim != 1 or self.indptr.size != self.shape[1] + 1:
+            raise ValueError(
+                f"SparseCSC indptr length ({self.indptr.size}) must equal n_cols + 1 ({self.shape[1] + 1})."
+            )
+        if self.data.ndim != 1 or self.indices.ndim != 1 or self.data.size != self.indices.size:
+            raise ValueError(
+                f"SparseCSC data ({self.data.shape}) and indices ({self.indices.shape}) must be 1-D with equal length."
+            )
+        if int(self.indptr[0]) != 0 or int(self.indptr[-1]) != int(self.data.size) or bool(np.any(np.diff(self.indptr) < 0)):
+            raise ValueError(
+                f"SparseCSC indptr must start at 0, be non-decreasing, and end at nnz={self.data.size}."
+            )
+        if self.indices.size > 0:
+            if not np.issubdtype(self.indices.dtype, np.integer):
+                raise ValueError(f"SparseCSC indices must have integer dtype, got {self.indices.dtype}.")
+            if int(np.min(self.indices)) < 0 or int(np.max(self.indices)) >= self.shape[0]:
+                raise ValueError(
+                    f"SparseCSC row indices must lie in [0, {self.shape[0] - 1}]."
+                )
         self.dtype = self.data.dtype
 
     @property
@@ -230,20 +251,20 @@ class _SimpleCSC:
         return int(self.data.size)
 
     @property
-    def T(self) -> "_SimpleCSR":
-        return _SimpleCSR(self.data, self.indices, self.indptr, (self.shape[1], self.shape[0]))
+    def T(self) -> "SparseCSR":
+        return SparseCSR(self.data, self.indices, self.indptr, (self.shape[1], self.shape[0]))
 
-    def tocsr(self) -> "_SimpleCSR":
+    def tocsr(self) -> "SparseCSR":
         G, N = self.shape
         if self.data.size == 0:
-            return _SimpleCSR(
+            return SparseCSR(
                 np.zeros(0, dtype=self.data.dtype),
                 np.zeros(0, dtype=np.int32),
                 np.zeros(G + 1, dtype=np.int64),
                 self.shape,
             )
         col_ids = np.repeat(np.arange(N, dtype=np.int32), np.diff(self.indptr))
-        order = np.argsort(self.indices, kind="mergesort")
+        order = np.argsort(self.indices, kind="stable")
         rows_s = self.indices[order]
         cols_s = col_ids[order]
         data_s = self.data[order]
@@ -251,11 +272,16 @@ class _SimpleCSC:
         row_indptr = np.empty(G + 1, dtype=np.int64)
         row_indptr[0] = 0
         np.cumsum(row_counts, out=row_indptr[1:])
-        return _SimpleCSR(data_s, cols_s, row_indptr, self.shape)
+        return SparseCSR(data_s, cols_s, row_indptr, self.shape)
 
 
-class _SimpleCSR:
-    """Minimal pure-NumPy CSR container with duck-typed SciPy CSR parity (zero SciPy)."""
+class SparseCSR:
+    """Minimal pure-NumPy CSR container with duck-typed SciPy CSR parity (zero SciPy).
+
+    Use ``shape=(n_genes, n_cells)`` (gene-major) for direct low-level engines such as
+    ``run_spatial_gradient_cr2`` and ``fit_singlecell_cr2``, or ``shape=(n_cells, n_genes)``
+    (cell-major) for AnnData-like wrappers (call ``.T.tocsr()`` to transpose orientation).
+    """
 
     __slots__ = ("data", "indices", "indptr", "shape", "dtype")
     format = "csr"
@@ -265,6 +291,27 @@ class _SimpleCSR:
         self.indices = np.asarray(indices)
         self.indptr = np.asarray(indptr, dtype=np.int64)
         self.shape = (int(shape[0]), int(shape[1]))
+        if self.shape[0] < 0 or self.shape[1] < 0:
+            raise ValueError(f"SparseCSR shape must be non-negative, got {self.shape}.")
+        if self.indptr.ndim != 1 or self.indptr.size != self.shape[0] + 1:
+            raise ValueError(
+                f"SparseCSR indptr length ({self.indptr.size}) must equal n_rows + 1 ({self.shape[0] + 1})."
+            )
+        if self.data.ndim != 1 or self.indices.ndim != 1 or self.data.size != self.indices.size:
+            raise ValueError(
+                f"SparseCSR data ({self.data.shape}) and indices ({self.indices.shape}) must be 1-D with equal length."
+            )
+        if int(self.indptr[0]) != 0 or int(self.indptr[-1]) != int(self.data.size) or bool(np.any(np.diff(self.indptr) < 0)):
+            raise ValueError(
+                f"SparseCSR indptr must start at 0, be non-decreasing, and end at nnz={self.data.size}."
+            )
+        if self.indices.size > 0:
+            if not np.issubdtype(self.indices.dtype, np.integer):
+                raise ValueError(f"SparseCSR indices must have integer dtype, got {self.indices.dtype}.")
+            if int(np.min(self.indices)) < 0 or int(np.max(self.indices)) >= self.shape[1]:
+                raise ValueError(
+                    f"SparseCSR column indices must lie in [0, {self.shape[1] - 1}]."
+                )
         self.dtype = self.data.dtype
 
     @property
@@ -272,17 +319,150 @@ class _SimpleCSR:
         return int(self.data.size)
 
     @property
-    def T(self) -> _SimpleCSC:
-        return _SimpleCSC(self.data, self.indices, self.indptr, (self.shape[1], self.shape[0]))
+    def T(self) -> SparseCSC:
+        return SparseCSC(self.data, self.indices, self.indptr, (self.shape[1], self.shape[0]))
 
-    def tocsr(self) -> "_SimpleCSR":
+    def tocsr(self) -> "SparseCSR":
         return self
 
-    def copy(self) -> "_SimpleCSR":
-        return _SimpleCSR(self.data.copy(), self.indices.copy(), self.indptr.copy(), self.shape)
+    def copy(self) -> "SparseCSR":
+        return SparseCSR(self.data.copy(), self.indices.copy(), self.indptr.copy(), self.shape)
 
-    def astype(self, dtype: Any) -> "_SimpleCSR":
-        return _SimpleCSR(self.data.astype(dtype), self.indices.copy(), self.indptr.copy(), self.shape)
+    def astype(self, dtype: Any) -> "SparseCSR":
+        return SparseCSR(self.data.astype(dtype), self.indices.copy(), self.indptr.copy(), self.shape)
+
+    def slice(
+        self,
+        rows: Sequence[int] | np.ndarray | None = None,
+        cols: Sequence[int] | np.ndarray | None = None,
+    ) -> "SparseCSR":
+        """Vectorized O(nnz) zero-SciPy row and/or column subsetting returning a new ``SparseCSR``.
+
+        Accepts boolean masks or integer index arrays (including negative indices; column indices
+        must be unique when subsetting columns).
+        """
+        G, N = self.shape
+
+        def _parse_sel(sel: Any, dim: int, label: str) -> np.ndarray:
+            arr = np.asarray(sel)
+            if arr.dtype == np.bool_:
+                if arr.ndim != 1 or arr.size != dim:
+                    raise ValueError(f"Boolean {label} mask must have length {dim}, got shape {arr.shape}.")
+                return np.flatnonzero(arr).astype(np.int64)
+            if arr.size == 0 and isinstance(sel, (list, tuple)):
+                return np.zeros(0, dtype=np.int64)
+            if arr.dtype.kind not in ("i", "u"):
+                raise TypeError(
+                    f"{label.capitalize()} selector must be a boolean mask or integer indices, got dtype {arr.dtype}."
+                )
+            flat = arr.reshape(-1)
+            if flat.size == 0:
+                return np.zeros(0, dtype=np.int64)
+            if flat.dtype.kind == "u":
+                if int(np.max(flat)) >= dim:
+                    raise IndexError(f"{label.capitalize()} indices out of bounds for size={dim}.")
+                if int(np.max(flat)) > np.iinfo(np.int64).max:
+                    return flat.astype(np.uint64, copy=False)
+                return flat.astype(np.int64, copy=False)
+            idx = flat.astype(np.int64, copy=False)
+            idx = np.where(idx < 0, idx + dim, idx)
+            if int(np.min(idx)) < 0 or int(np.max(idx)) >= dim:
+                raise IndexError(f"{label.capitalize()} indices out of bounds for size={dim}.")
+            return idx
+
+        if rows is None:
+            row_idx = None
+            G_new = G
+        else:
+            row_idx = _parse_sel(rows, G, "row")
+            G_new = int(row_idx.size)
+
+        if cols is None:
+            col_idx = None
+            N_new = N
+        else:
+            col_idx = _parse_sel(cols, N, "column")
+            N_new = int(col_idx.size)
+            if N_new > 0 and np.unique(col_idx).size != N_new:
+                raise ValueError("SparseCSR.slice(cols=...) requires unique column indices.")
+
+        keep_idx_dtype = self.indices.dtype if cols is None else (
+            np.int64 if (N_new > np.iinfo(np.int32).max or self.indices.dtype == np.int64) else np.int32
+        )
+        if G_new == 0 or N_new == 0 or self.data.size == 0:
+            return SparseCSR(
+                np.zeros(0, dtype=self.data.dtype),
+                np.zeros(0, dtype=keep_idx_dtype),
+                np.zeros(G_new + 1, dtype=np.int64),
+                (G_new, N_new),
+            )
+
+        if row_idx is None:
+            s_data = self.data
+            s_indices = self.indices
+            s_indptr = self.indptr
+        else:
+            starts = self.indptr[row_idx]
+            lens = self.indptr[row_idx + 1] - starts
+            tot = int(np.sum(lens))
+            s_indptr = np.empty(G_new + 1, dtype=np.int64)
+            s_indptr[0] = 0
+            np.cumsum(lens, out=s_indptr[1:])
+            if tot == 0:
+                return SparseCSR(
+                    np.zeros(0, dtype=self.data.dtype),
+                    np.zeros(0, dtype=keep_idx_dtype),
+                    s_indptr,
+                    (G_new, N_new),
+                )
+            # Vectorized ragged gather without per-row Python loops
+            nz_rows = lens > 0
+            nz_starts = starts[nz_rows]
+            nz_lens = lens[nz_rows]
+            nz_offsets = np.cumsum(nz_lens) - nz_lens
+            gather = np.arange(tot, dtype=np.int64) + np.repeat(nz_starts - nz_offsets, nz_lens)
+            s_data = self.data[gather]
+            s_indices = self.indices[gather]
+
+        if col_idx is None:
+            return SparseCSR(
+                s_data.copy() if row_idx is None else s_data,
+                s_indices.copy() if row_idx is None else s_indices,
+                s_indptr.copy() if row_idx is None else s_indptr,
+                (G_new, N_new),
+            )
+
+        if N <= 16_777_216:
+            col_map = np.full(N, -1, dtype=keep_idx_dtype)
+            col_map[col_idx] = np.arange(N_new, dtype=keep_idx_dtype)
+            new_cols = col_map[s_indices]
+            keep = new_cols >= 0
+        else:
+            # Sparse O(N_new) column remapping for huge virtual column dimensions (avoids multi-GiB LUT)
+            # Keep both arrays in a common integer dtype (never promote int64 + uint64 -> float64)
+            cmp_dtype = np.uint64 if (s_indices.dtype == np.uint64 or col_idx.dtype == np.uint64) else np.int64
+            order_c = np.argsort(col_idx)
+            sorted_c = col_idx[order_c].astype(cmp_dtype, copy=False)
+            s_idx_cmp = s_indices.astype(cmp_dtype, copy=False)
+            pos = np.searchsorted(sorted_c, s_idx_cmp)
+            in_b = pos < N_new
+            pos_safe = np.where(in_b, pos, 0)
+            keep = in_b & (sorted_c[pos_safe] == s_idx_cmp)
+            new_cols = order_c[pos_safe].astype(keep_idx_dtype, copy=False)
+        if not bool(np.any(keep)):
+            return SparseCSR(
+                np.zeros(0, dtype=self.data.dtype),
+                np.zeros(0, dtype=keep_idx_dtype),
+                np.zeros(G_new + 1, dtype=np.int64),
+                (G_new, N_new),
+            )
+        row_ids = np.repeat(np.arange(G_new, dtype=np.int64), np.diff(s_indptr))
+        kept_rows = row_ids[keep]
+        counts = np.bincount(kept_rows, minlength=G_new)
+        out_indptr = np.empty(G_new + 1, dtype=np.int64)
+        out_indptr[0] = 0
+        np.cumsum(counts, out=out_indptr[1:])
+        return SparseCSR(s_data[keep].copy(), new_cols[keep].copy(), out_indptr, (G_new, N_new))
 
     def sum_duplicates(self) -> None:
         G, _ = self.shape
@@ -336,10 +516,10 @@ class _SimpleCSR:
         self.indices = self.indices[keep]
         self.data = self.data[keep]
 
-    def tocsc(self) -> _SimpleCSC:
+    def tocsc(self) -> SparseCSC:
         G, N = self.shape
         if self.data.size == 0:
-            return _SimpleCSC(
+            return SparseCSC(
                 np.zeros(0, dtype=self.data.dtype),
                 np.zeros(0, dtype=np.int32),
                 np.zeros(N + 1, dtype=np.int64),
@@ -354,7 +534,7 @@ class _SimpleCSR:
         col_indptr = np.empty(N + 1, dtype=np.int64)
         col_indptr[0] = 0
         np.cumsum(col_counts, out=col_indptr[1:])
-        return _SimpleCSC(data_s, rows_s, col_indptr, self.shape)
+        return SparseCSC(data_s, rows_s, col_indptr, self.shape)
 
     def toarray(self) -> np.ndarray:
         G, N = self.shape
@@ -474,7 +654,12 @@ class _SimpleCSR:
             out_indptr[r + 1] = out_indptr[r] + len(row_cols)
         out_idx = np.concatenate(c_parts) if c_parts else np.zeros(0, dtype=np.int32)
         out_dat = np.concatenate(d_parts) if d_parts else np.zeros(0, dtype=sub.data.dtype)
-        return _SimpleCSR(out_dat, out_idx, out_indptr, (n_out_r, n_out_c))
+        return SparseCSR(out_dat, out_idx, out_indptr, (n_out_r, n_out_c))
+
+
+# Backwards-compatible internal aliases
+_SimpleCSC = SparseCSC
+_SimpleCSR = SparseCSR
 
 
 def _dense_to_csr(arr: np.ndarray) -> _SimpleCSR:

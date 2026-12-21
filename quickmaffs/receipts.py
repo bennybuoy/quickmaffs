@@ -1344,7 +1344,16 @@ def format_receipt_markdown(
             f"(`{dfr_s}`) by small-arm / stability guard"
         )
     elif math.isfinite(receipt.df) and receipt.df > max(receipt.n_donors - 1, 0) + 1e-6:
-        df_note = "Effective df (includes across-feature empirical Bayes df moderation; exceeds P-1 via variance borrowing)"
+        if str(receipt.modality).startswith("spatial"):
+            df_note = (
+                "Effective df (median per-donor within-section spatial residual df; "
+                "exceeds P-1 via within-donor spatial degrees of freedom)"
+            )
+        else:
+            df_note = (
+                "Effective df (includes across-feature empirical Bayes df moderation; "
+                "exceeds P-1 via variance borrowing)"
+            )
     else:
         df_note = "Effective df"
 
@@ -2994,4 +3003,85 @@ def generate_bulk_feature_receipt(
         n_tests=n_tests,
         backend=backend,
         studentized=studentized,
+    )
+
+
+def generate_proteomics_feature_receipt(
+    result: Mapping[str, Any],
+    feature: int | str = 0,
+    *,
+    max_flips: int = 131072,
+    seed: int = 0,
+    alpha: float = 0.05,
+    studentized: bool | str = "auto",
+    backend: str = "auto",
+) -> FeatureMathReceipt:
+    """Emit a verified Layer 2 ``FeatureMathReceipt`` for a protein from proteomics wrappers.
+
+    Accepts outputs from ``run_proteomics_dataframe``, ``run_proteomics_gh_mnar_de``,
+    or ``run_tobit_mnar_de`` (when ``result['donor_evidence']`` is populated).
+    Automatically populates ``effect``, ``se``, ``stat``, ``df``, ``p_param``, ``q_val``,
+    and ``n_tests`` so the receipt matches the published proteomics summary table.
+    """
+    if not isinstance(result, Mapping):
+        raise TypeError(
+            f"result must be a mapping from run_proteomics_dataframe / run_proteomics_gh_mnar_de, "
+            f"got {type(result).__name__}."
+        )
+    ev = result.get("donor_evidence")
+    if ev is None:
+        raise ValueError(
+            "result['donor_evidence'] is None; run run_proteomics_dataframe(..., return_evidence=True) "
+            "or attach build_proteomics_donor_evidence(...) before generating a proteomics receipt."
+        )
+    idx = ev.feature_index(feature)
+
+    def _pick(keys: tuple[str, ...]) -> float | None:
+        for k in keys:
+            v = result.get(k)
+            if v is not None:
+                arr = np.asarray(v, dtype=np.float64).reshape(-1)
+                if idx < arr.size:
+                    return float(arr[idx])
+        return None
+
+    eff = _pick(("lfc_log2",))
+    se = _pick(("se_log2", "se_cr2_log2"))
+    stat = _pick(("t_stat",))
+    df = _pick(("df_eff", "df_cr2"))
+    p_param = _pick(("p_raw", "p_comp"))
+    q_val = _pick(("q_fdr", "q_bh", "q_comp"))
+    n_tests: int | None = None
+    extra_warnings: list[str] = []
+    t_mask = result.get("testable", result.get("valid_protein"))
+    if t_mask is not None:
+        t_arr = np.asarray(t_mask, dtype=bool).reshape(-1)
+        n_tests = int(np.sum(t_arr))
+        if idx < t_arr.size and not bool(t_arr[idx]):
+            eff = math.nan
+            se = math.nan
+            stat = math.nan
+            df = math.nan
+            p_param = math.nan
+            q_val = math.nan
+            extra_warnings.append(
+                "Feature is marked untestable/invalid in the proteomics fit; parametric fields are NaN."
+            )
+
+    return generate_feature_receipt(
+        ev,
+        feature=idx,
+        effect=eff,
+        se=se,
+        stat=stat,
+        df=df,
+        p_param=p_param,
+        q_val=q_val,
+        extra_warnings=extra_warnings or None,
+        max_flips=max_flips,
+        seed=seed,
+        alpha=alpha,
+        n_tests=n_tests,
+        studentized=studentized,
+        backend=backend,
     )

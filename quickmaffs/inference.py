@@ -688,11 +688,35 @@ def detect_subpopulation_drivers(
             d_c = (n_ctrl - k_ctrl[cand]).astype(np.int64)
             tail_p[cand] = hypergeom_sf_native(a_c, b_c, c_c, d_c)
         else:
-            from scipy.stats import fisher_exact
-
+            # Pure-Python exact log-gamma one-sided Fisher/hypergeometric upper tail (zero SciPy)
+            lg = math.lgamma
             for g in cand:
-                table = [[int(k_case[g]), int(n_case - k_case[g])], [int(k_ctrl[g]), int(n_ctrl - k_ctrl[g])]]
-                tail_p[g] = float(fisher_exact(table, alternative="greater").pvalue)
+                a_i = int(k_case[g])
+                b_i = int(n_case - a_i)
+                c_i = int(k_ctrl[g])
+                d_i = int(n_ctrl - c_i)
+                n1 = a_i + b_i
+                k_tot = a_i + c_i
+                n_tot = n1 + c_i + d_i
+                x_hi = min(n1, k_tot)
+                if a_i <= max(0, n1 + k_tot - n_tot):
+                    tail_p[g] = 1.0
+                    continue
+                if a_i > x_hi:
+                    tail_p[g] = 0.0
+                    continue
+                log_denom = lg(n_tot + 1) - lg(n1 + 1) - lg(n_tot - n1 + 1)
+                log_k = lg(k_tot + 1)
+                log_nk = lg(n_tot - k_tot + 1)
+                lps = [
+                    (log_k - lg(x + 1) - lg(k_tot - x + 1))
+                    + (log_nk - lg(n1 - x + 1) - lg(n_tot - k_tot - (n1 - x) + 1))
+                    - log_denom
+                    for x in range(a_i, x_hi + 1)
+                ]
+                m_lp = max(lps)
+                p_val = math.exp(m_lp) * sum(math.exp(lp - m_lp) for lp in lps)
+                tail_p[g] = float(min(1.0, max(0.0, p_val)))
     if paired:
         spikes = log_norm > thresh[:, None]
         for g in cand:

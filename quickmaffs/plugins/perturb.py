@@ -174,7 +174,7 @@ def _neutralize_result(
     G: int, valid_rows: np.ndarray, lfc_est: np.ndarray | None = None
 ) -> dict[str, Any]:
     lfc = np.zeros(G, dtype=np.float64) if lfc_est is None else np.where(valid_rows, lfc_est, np.nan)
-    se = np.where(valid_rows, 1e6, np.nan)
+    se = np.full(G, np.nan, dtype=np.float64)
     df = np.where(valid_rows, 1.0, np.nan)
     p = np.where(valid_rows, 1.0, np.nan)
     gs = np.where(valid_rows, 0.0, np.nan)
@@ -2053,6 +2053,8 @@ def run_perturb_v4_cr2(
             "n_target_guides": n_target_guides_raw,
             "n_control_guides": n_control_guides_raw,
             "n_donors": n_donors,
+            "n_target_cells": int(np.sum(is_target)),
+            "n_control_cells": int(n_sub - int(np.sum(is_target))),
             "unit_ids": unit_ids,
             "target_units": target_unit_ids,
             "control_units": control_unit_ids,
@@ -2060,10 +2062,14 @@ def run_perturb_v4_cr2(
             "unit_n_cells": unrep_unit_cells,
             "unit_weights": np.zeros(K_tot, dtype=np.float64),
             "unit_profiles": np.full((K_tot, G), np.nan, dtype=np.float64),
+            "unit_profiles_perm": np.full((K_tot, G), np.nan, dtype=np.float64),
+            "signed_scores": np.full((K_tot, G), np.nan, dtype=np.float64),
             "guide_weights": np.full((G, K_tot), np.nan, dtype=np.float64),
             "sigma_c": nan_g.copy(),
             "d0_c": 0.0,
             "s0_c_sq": math.nan,
+            "phi0_c": math.nan,
+            "lfc_ratio_log2": res_n["lfc_log2"].copy(),
             "t_stat": np.where(valid_rows, 0.0, np.nan),
             "p_exact": res_n["p_comp"].copy(),
             "p_mid": res_n["p_comp"].copy(),

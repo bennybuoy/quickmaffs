@@ -2092,6 +2092,10 @@ def _single_result_to_columns(
         # For engines without explicit `testable` (e.g. TMT `valid_protein`), exclude neutralized
         # or non-finite rows (p=NaN or neutral se>=1e6 with p=1) from `testable=True`.
         if test_k != "testable":
+            if test_k == "valid_protein":
+                _, conv_v = _lookup(("converged",))
+                if conv_v is not None:
+                    t_bool &= np.asarray(conv_v, dtype=bool)
             if p_v is not None:
                 p_f = np.asarray(p_v, dtype=np.float64)
                 t_bool &= np.isfinite(p_f)

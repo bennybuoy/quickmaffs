@@ -2087,48 +2087,51 @@ def _read_h5_obs_column(obs_grp: Any, col: str, h5py_mod: Any) -> np.ndarray:
     codes (``codes < 0``, e.g. ``-1`` for NaN) and masked nullable entries are mapped to
     ``np.nan`` (numeric) or ``None`` inside an ``object`` array (never silently coerced to ``""``).
     """
+    def _decode_cat_codes(cats: np.ndarray, raw_codes: np.ndarray) -> np.ndarray:
+        if cats.ndim != 1 or raw_codes.ndim != 1:
+            raise ValueError(
+                f"HDF5 categorical /obs/{col!r} must have 1-D codes and categories."
+            )
+        if (
+            not np.issubdtype(raw_codes.dtype, np.integer)
+            or np.issubdtype(raw_codes.dtype, np.bool_)
+        ):
+            raise ValueError(
+                f"HDF5 categorical /obs/{col!r} codes must have an integer dtype, got {raw_codes.dtype}."
+            )
+        if raw_codes.size == 0:
+            return np.empty(raw_codes.shape, dtype=(cats.dtype if cats.size > 0 else object))
+        if raw_codes.dtype.kind == "u":
+            if bool(np.any(raw_codes >= np.uint64(cats.size))):
+                raise ValueError(
+                    f"HDF5 categorical /obs/{col!r} contains out-of-range codes >= {cats.size}."
+                )
+            codes = raw_codes.astype(np.int64)
+        else:
+            codes = raw_codes.astype(np.int64, copy=False)
+            if bool(np.any(codes >= cats.size)):
+                raise ValueError(
+                    f"HDF5 categorical /obs/{col!r} contains out-of-range codes >= {cats.size}."
+                )
+        valid_c = codes >= 0
+        if bool(np.all(valid_c)):
+            return cats[codes]
+        if cats.dtype.kind in ("i", "u", "f"):
+            out_f = np.full(codes.shape, np.nan, dtype=np.float64)
+            if bool(np.any(valid_c)):
+                out_f[valid_c] = cats[codes[valid_c]].astype(np.float64, copy=False)
+            return out_f
+        out_obj = np.full(codes.shape, None, dtype=object)
+        if bool(np.any(valid_c)):
+            out_obj[valid_c] = cats[codes[valid_c]].astype(object)
+        return out_obj
+
     item = obs_grp[col]
     if isinstance(item, h5py_mod.Group):
         if "codes" in item and "categories" in item:
             cats = _decode_h5_1d(np.asarray(item["categories"][:]))
             raw_codes = np.asarray(item["codes"][:])
-            if cats.ndim != 1 or raw_codes.ndim != 1:
-                raise ValueError(
-                    f"HDF5 categorical /obs/{col!r} must have 1-D codes and categories."
-                )
-            if (
-                not np.issubdtype(raw_codes.dtype, np.integer)
-                or np.issubdtype(raw_codes.dtype, np.bool_)
-            ):
-                raise ValueError(
-                    f"HDF5 categorical /obs/{col!r} codes must have an integer dtype, got {raw_codes.dtype}."
-                )
-            if raw_codes.size == 0:
-                return np.empty(raw_codes.shape, dtype=(cats.dtype if cats.size > 0 else object))
-            if raw_codes.dtype.kind == "u":
-                if bool(np.any(raw_codes >= np.uint64(cats.size))):
-                    raise ValueError(
-                        f"HDF5 categorical /obs/{col!r} contains out-of-range codes >= {cats.size}."
-                    )
-                codes = raw_codes.astype(np.int64)
-            else:
-                codes = raw_codes.astype(np.int64, copy=False)
-                if bool(np.any(codes >= cats.size)):
-                    raise ValueError(
-                        f"HDF5 categorical /obs/{col!r} contains out-of-range codes >= {cats.size}."
-                    )
-            valid_c = codes >= 0
-            if bool(np.all(valid_c)):
-                return cats[codes]
-            if cats.dtype.kind in ("i", "u", "f"):
-                out_f = np.full(codes.shape, np.nan, dtype=np.float64)
-                if bool(np.any(valid_c)):
-                    out_f[valid_c] = cats[codes[valid_c]].astype(np.float64, copy=False)
-                return out_f
-            out_obj = np.full(codes.shape, None, dtype=object)
-            if bool(np.any(valid_c)):
-                out_obj[valid_c] = cats[codes[valid_c]].astype(object)
-            return out_obj
+            return _decode_cat_codes(cats, raw_codes)
         if "values" in item and "mask" in item:
             vals = _decode_h5_1d(np.asarray(item["values"][:]))
             mask = np.asarray(item["mask"][:], dtype=bool)
@@ -2148,6 +2151,33 @@ def _read_h5_obs_column(obs_grp: Any, col: str, h5py_mod: Any) -> np.ndarray:
         raise ValueError(
             f"Unsupported HDF5 encoding for /obs/{col!r}: keys={sorted(item.keys())!r}."
         )
+    # Legacy AnnData <= 0.7 categorical dataset: integer codes + attr['categories'] ref or /obs/__categories/<col>
+    if np.issubdtype(item.dtype, np.integer) and not np.issubdtype(item.dtype, np.bool_):
+        cat_ds = None
+        ref = item.attrs.get("categories") if hasattr(item, "attrs") else None
+        if ref is not None:
+            if isinstance(ref, h5py_mod.Reference):
+                try:
+                    cat_ds = obs_grp.file[ref]
+                except Exception:
+                    cat_ds = None
+            elif isinstance(ref, (str, bytes, np.bytes_)):
+                ref_name = ref.decode("utf-8") if isinstance(ref, (bytes, np.bytes_)) else str(ref)
+                if (
+                    "__categories" in obs_grp
+                    and isinstance(obs_grp["__categories"], h5py_mod.Group)
+                    and ref_name in obs_grp["__categories"]
+                ):
+                    cat_ds = obs_grp["__categories"][ref_name]
+                elif ref_name in obs_grp and ref_name != col:
+                    cat_ds = obs_grp[ref_name]
+        if cat_ds is None and "__categories" in obs_grp and isinstance(obs_grp["__categories"], h5py_mod.Group):
+            if col in obs_grp["__categories"]:
+                cat_ds = obs_grp["__categories"][col]
+        if cat_ds is not None:
+            cats = _decode_h5_1d(np.asarray(cat_ds[:]))
+            raw_codes = np.asarray(item[:])
+            return _decode_cat_codes(cats, raw_codes)
     return _decode_h5_1d(np.asarray(item[:]))
 
 
@@ -2163,6 +2193,7 @@ def run_streaming_h5ad(
     reference_levels: Mapping[str, Any] | None = None,
     cell_type_col: str | None = None,
     groups_col: str | None = None,
+    cell_mask: Sequence[bool] | np.ndarray | None = None,
     gene_ids: Sequence[str] | None = None,
     **kwargs: Any,
 ) -> dict[str, Any]:
@@ -2235,12 +2266,28 @@ def run_streaming_h5ad(
             )
         for c in needed_cols:
             col_arr = _read_h5_obs_column(obs_grp, c, h5py)
-            _validate_nonmissing_obs_array(col_arr, f"/obs/{c}")
             obs_all[c] = col_arr
 
     obs_lens = {c: int(v.shape[0]) for c, v in obs_all.items()}
     if len(set(obs_lens.values())) > 1:
         raise ValueError(f"Mismatched /obs column lengths in {h5_path}: {obs_lens!r}.")
+    n_obs_total = next(iter(obs_lens.values()))
+
+    mask_b: np.ndarray | None = None
+    if cell_mask is not None:
+        m_arr = np.asarray(cell_mask)
+        if m_arr.dtype != np.bool_ or m_arr.ndim != 1 or m_arr.size != n_obs_total:
+            raise ValueError(
+                f"cell_mask must be a 1-D boolean array of length {n_obs_total}, "
+                f"got shape={m_arr.shape}, dtype={m_arr.dtype}."
+            )
+        if int(np.sum(m_arr)) == 0:
+            raise ValueError("cell_mask selected 0 cells; at least 1 cell must be retained.")
+        mask_b = m_arr
+        obs_all = {c: v[mask_b] for c, v in obs_all.items()}
+
+    for c in needed_cols:
+        _validate_nonmissing_obs_array(obs_all[c], f"/obs/{c}")
 
     des = design_from_formula(
         formula,
@@ -2259,27 +2306,22 @@ def run_streaming_h5ad(
     ct_all = obs_all[str(cell_type_col)] if cell_type_col is not None else None
     grp_all = obs_all[str(groups_col)] if groups_col is not None else None
 
-    def _meta_fn(_raw_meta: dict[str, Any], start: int, end: int) -> dict[str, Any]:
-        out_m: dict[str, Any] = {
-            "donor_ids": donor_all[start:end],
-            "X": X_all[start:end],
-        }
-        if ct_all is not None:
-            out_m["cell_type"] = ct_all[start:end]
-        if grp_all is not None:
-            out_m["groups"] = grp_all[start:end]
-        return out_m
-
     if mode_norm == "manifold":
         from .plugins.manifold import run_streaming_manifold_h5ad
 
+        if mask_b is not None:
+            X_man = np.zeros((n_obs_total, X_all.shape[1]), dtype=np.float64)
+            X_man[mask_b] = X_all
+        else:
+            X_man = X_all
         res = run_streaming_manifold_h5ad(
             h5_path,
             str(cl_col),
-            X_all,
+            X_man,
             c_vec,
             x_key=x_key,
             strata_col=cell_type_col,
+            cell_mask=mask_b,
             gene_ids=gene_ids,
             chunk_cells=chunk_cells,
             **kwargs,
@@ -2288,14 +2330,67 @@ def run_streaming_h5ad(
         res.setdefault("column_names", des["column_names"])
         return res
 
-    stream = ChunkedCSRStream.from_h5ad(
-        h5_path,
-        chunk_cells=chunk_cells,
-        obs_cols=[],
-        x_key=x_key,
-        gene_ids=gene_ids,
-        meta_fn=_meta_fn,
-    )
+    if mask_b is None:
+        def _meta_fn(_raw_meta: dict[str, Any], start: int, end: int) -> dict[str, Any]:
+            out_m: dict[str, Any] = {
+                "donor_ids": donor_all[start:end],
+                "X": X_all[start:end],
+            }
+            if ct_all is not None:
+                out_m["cell_type"] = ct_all[start:end]
+            if grp_all is not None:
+                out_m["groups"] = grp_all[start:end]
+            return out_m
+
+        stream = ChunkedCSRStream.from_h5ad(
+            h5_path,
+            chunk_cells=chunk_cells,
+            obs_cols=[],
+            x_key=x_key,
+            gene_ids=gene_ids,
+            meta_fn=_meta_fn,
+        )
+    else:
+        raw_stream = ChunkedCSRStream.from_h5ad(
+            h5_path,
+            chunk_cells=chunk_cells,
+            obs_cols=[],
+            x_key=x_key,
+            gene_ids=gene_ids,
+            meta_fn=lambda _rm, s, e: {"_s": s, "_e": e},
+        )
+        n_kept_tot = int(np.sum(mask_b))
+
+        def _masked_factory():
+            kept_off = 0
+            for csr_ch, meta_ch in raw_stream:
+                s_i = int(meta_ch["_s"])
+                e_i = int(meta_ch["_e"])
+                m_ch = mask_b[s_i:e_i]
+                k_n = int(np.sum(m_ch))
+                if k_n == 0:
+                    continue
+                sub_csr = csr_ch if k_n == (e_i - s_i) else csr_ch.slice(cols=m_ch)
+                out_m: dict[str, Any] = {
+                    "donor_ids": donor_all[kept_off : kept_off + k_n],
+                    "X": X_all[kept_off : kept_off + k_n],
+                }
+                if ct_all is not None:
+                    out_m["cell_type"] = ct_all[kept_off : kept_off + k_n]
+                if grp_all is not None:
+                    out_m["groups"] = grp_all[kept_off : kept_off + k_n]
+                kept_off += k_n
+                yield sub_csr, out_m
+
+        stream = ChunkedCSRStream(
+            _masked_factory,
+            n_genes=raw_stream.n_genes,
+            gene_ids=raw_stream.gene_ids,
+            n_cells=n_kept_tot,
+            chunk_cells=chunk_cells,
+            source_type="h5ad_masked",
+            orientation="genes_by_cells",
+        )
 
     if mode_norm == "pseudobulk":
         res = run_streaming_pseudobulk_cr2(
@@ -2538,11 +2633,15 @@ def _run_unclustered_finegray_batch(
         "feature_ids": fids,
         "log_hr": log_hr,
         "hazard_ratio": hazard_ratio,
+        "log_shr": log_hr.copy(),
+        "subdist_hr": hazard_ratio.copy(),
         "se_comp": se_comp,
         "t_stat": t_stat,
         "df_eff": df_eff,
         "p_comp": p_comp,
         "q_comp": q_comp,
+        "p_raw": p_comp.copy(),
+        "q_bh": q_comp.copy(),
         "p_ph": p_comp.copy(),
         "q_ph": q_comp.copy(),
         "p_spa_ph": np.full(G, np.nan, dtype=np.float64),
@@ -2705,6 +2804,32 @@ def run_survival_dataframe(
     out["time_col"] = str(time_col)
     out["status_col"] = str(status_col)
     out["cluster_col"] = str(cluster_col) if cluster_col is not None else None
+    if mode_norm == "finegray":
+        if "log_shr" not in out and "log_hr" in out:
+            out["log_shr"] = np.asarray(out["log_hr"], dtype=np.float64)
+        if "subdist_hr" not in out and "hazard_ratio" in out:
+            out["subdist_hr"] = np.asarray(out["hazard_ratio"], dtype=np.float64)
+        if "log_hr" not in out and "log_shr" in out:
+            out["log_hr"] = np.asarray(out["log_shr"], dtype=np.float64)
+        if "hazard_ratio" not in out and "subdist_hr" in out:
+            out["hazard_ratio"] = np.asarray(out["subdist_hr"], dtype=np.float64)
+        if "p_comp" not in out and "p_raw" in out:
+            out["p_comp"] = np.asarray(out["p_raw"], dtype=np.float64)
+        if "q_comp" not in out and "q_bh" in out:
+            out["q_comp"] = np.asarray(out["q_bh"], dtype=np.float64)
+        if "p_raw" not in out and "p_comp" in out:
+            out["p_raw"] = np.asarray(out["p_comp"], dtype=np.float64)
+        if "q_bh" not in out and "q_comp" in out:
+            out["q_bh"] = np.asarray(out["q_comp"], dtype=np.float64)
+    else:
+        if "p_ph" not in out and "p_comp" in out:
+            out["p_ph"] = np.asarray(out["p_comp"], dtype=np.float64)
+        if "q_ph" not in out and "q_comp" in out:
+            out["q_ph"] = np.asarray(out["q_comp"], dtype=np.float64)
+        out.setdefault("frailty_tau2", 0.0)
+    summary_dict = _result_to_columns_dict(out, feature_ids=fids_str)
+    out["summary_dict"] = summary_dict
+    out["summary"] = _maybe_to_pandas_df(summary_dict)
     return out
 
 
@@ -3016,11 +3141,29 @@ def run_proteomics_dataframe(
                 clusters=cl_arr,
             )
 
+    if "testable" not in out and "valid_protein" in out:
+        t_bool = np.asarray(out["valid_protein"], dtype=bool).copy()
+        if "converged" in out:
+            t_bool &= np.asarray(out["converged"], dtype=bool)
+        p_raw_p = out.get("p_raw")
+        se_p = out.get("se_log2", out.get("se_cr2_log2"))
+        if p_raw_p is not None:
+            p_f = np.asarray(p_raw_p, dtype=np.float64)
+            t_bool &= np.isfinite(p_f)
+            if se_p is not None:
+                s_f = np.asarray(se_p, dtype=np.float64)
+                t_bool &= np.isfinite(s_f) & ~((s_f >= 1e6 - 1.0) & (p_f >= 1.0 - 1e-12))
+        out["testable"] = t_bool
+    if "valid_protein" not in out and "testable" in out:
+        out["valid_protein"] = np.asarray(out["testable"], dtype=bool)
     out.setdefault("feature_ids", tuple(fids_str))
     out.setdefault("sample_ids", tuple(sids_str))
     out["column_names"] = des["column_names"]
     out["contrast_vector"] = c_vec
     out["mnar"] = bool(mnar)
+    summary_dict = _result_to_columns_dict(out, feature_ids=fids_str)
+    out["summary_dict"] = summary_dict
+    out["summary"] = _maybe_to_pandas_df(summary_dict)
     return out
 
 

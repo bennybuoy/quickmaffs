@@ -44,6 +44,7 @@ import math
 import os
 from pathlib import Path
 from typing import Any
+import warnings
 
 import numpy as np
 
@@ -127,7 +128,12 @@ __all__ = [
 def _find_exact_library_path() -> Path | None:
     from ._native_loader import find_native_library
 
-    return find_native_library("libquickmaffs_exact.so", env_var="QUICKMAFFS_EXACT_SO")
+    return find_native_library(
+        "libquickmaffs_exact.so",
+        env_var="QUICKMAFFS_EXACT_SO",
+        required_symbol="quickmaffs_exact_isa_level",
+        verify_load=True,
+    )
 
 
 @lru_cache(maxsize=None)
@@ -513,9 +519,19 @@ class DonorEvidence:
         if isinstance(feature, str):
             assert self.feature_ids is not None
             try:
-                return self.feature_ids.index(feature)
+                idx = self.feature_ids.index(feature)
             except ValueError as exc:
                 raise KeyError(f"Feature {feature!r} not found in DonorEvidence.") from exc
+            n_matches = self.feature_ids.count(feature)
+            if n_matches > 1:
+                warnings.warn(
+                    f"Feature name {feature!r} appears {n_matches} times in DonorEvidence.feature_ids; "
+                    f"selecting the first occurrence at index {idx}. Pass an integer index or disambiguate "
+                    "duplicate feature IDs to avoid ambiguity.",
+                    UserWarning,
+                    stacklevel=2,
+                )
+            return idx
         raise TypeError(f"feature must be int index or str name, got {type(feature).__name__}.")
 
     def select_feature(self, feature: int | str) -> DonorEvidence:
@@ -1046,6 +1062,55 @@ def _welch_df_pval_for_split(
     return out
 
 
+def _welch_df_pval_batch(
+    U: np.ndarray,
+    idx1_batch: np.ndarray,
+    idx0_batch: np.ndarray,
+    n0: int,
+    n1: int,
+) -> np.ndarray:
+    """Vectorized batch Welch-Satterthwaite Student-t two-sided p-values for ``B`` splits.
+
+    ``U`` has shape ``(N, G_act)``, ``idx1_batch`` has shape ``(B, n1)``, and ``idx0_batch``
+    has shape ``(B, n0)``. Returns shape ``(B, G_act)`` with exact two-pass centered variances
+    and a single C++20-backed ``t_sf_two_sided`` evaluation per batch.
+    """
+    N = U.shape[0]
+    B = idx1_batch.shape[0]
+    G_act = U.shape[1]
+    u1 = U[idx1_batch, :]  # (B, n1, G_act)
+    u0 = U[idx0_batch, :]  # (B, n0, G_act)
+    m1 = np.mean(u1, axis=1)
+    m0 = np.mean(u0, axis=1)
+    d1 = u1 - m1[:, None, :]
+    d0 = u0 - m0[:, None, :]
+    v1 = np.sum(d1 * d1, axis=1) / float(n1 - 1)
+    v0 = np.sum(d0 * d0, axis=1) / float(n0 - 1)
+    a1 = v1 / float(n1)
+    a0 = v0 / float(n0)
+    var_diff = a1 + a0
+    diff = np.abs(m1 - m0)
+
+    out = np.ones((B, G_act), dtype=np.float64)
+    zero_var = var_diff <= 1e-28
+    out[zero_var & (diff > 1e-14)] = 0.0
+    pos = ~zero_var
+    if np.any(pos):
+        vd_p = var_diff[pos]
+        a1_p = a1[pos]
+        a0_p = a0[pos]
+        t_abs = diff[pos] / np.sqrt(vd_p)
+        denom_df = (a1_p * a1_p) / float(n1 - 1) + (a0_p * a0_p) / float(n0 - 1)
+        nu = np.where(
+            denom_df > 1e-300,
+            (vd_p * vd_p) / np.maximum(denom_df, 1e-300),
+            float(max(N - 2, 1)),
+        )
+        nu = np.maximum(nu, 1.0)
+        out[pos] = np.asarray(t_sf_two_sided(t_abs, nu), dtype=np.float64)
+    return out
+
+
 def _exact_perm_2arm_studentized_python(
     s_soa: np.ndarray,
     arm1_mask: np.ndarray,
@@ -1156,36 +1221,50 @@ def _exact_perm_2arm_studentized_python(
 
         bs_acc = np.zeros(act_idx.size, dtype=np.uint64)
         bt_acc = np.zeros(act_idx.size, dtype=np.uint64)
+        # Keep batch buffer <= ~16 MB even for wide feature blocks while saturating C++ t_sf_two_sided
+        batch_sz = max(1, min(2048, 262144 // max(1, N * act_idx.size)))
 
         if use_exact:
+            all_idx_arr = np.arange(N, dtype=np.int64)
             if balanced:
-                for comb in itertools.combinations(range(1, N), n1 - 1):
-                    pw = _welch_df_pval_for_split(U, [0, *comb], n0, n1)
-                    lt = pw < lo
-                    le = pw <= hi
-                    bs_acc += lt.astype(np.uint64)
-                    bt_acc += (le & ~lt).astype(np.uint64)
-                bs_acc *= np.uint64(2)
-                bt_acc *= np.uint64(2)
+                comb_iter = ((0, *c) for c in itertools.combinations(range(1, N), n1 - 1))
+                scale_mult = np.uint64(2)
             else:
-                for comb in itertools.combinations(range(N), n1):
-                    pw = _welch_df_pval_for_split(U, list(comb), n0, n1)
-                    lt = pw < lo
-                    le = pw <= hi
-                    bs_acc += lt.astype(np.uint64)
-                    bt_acc += (le & ~lt).astype(np.uint64)
+                comb_iter = itertools.combinations(range(N), n1)
+                scale_mult = np.uint64(1)
+            while True:
+                chunk = list(itertools.islice(comb_iter, batch_sz))
+                if not chunk:
+                    break
+                b_n = len(chunk)
+                idx1_b = np.asarray(chunk, dtype=np.int64)
+                mask_b = np.ones((b_n, N), dtype=np.bool_)
+                mask_b[np.arange(b_n)[:, None], idx1_b] = False
+                idx0_b = np.broadcast_to(all_idx_arr[None, :], (b_n, N))[mask_b].reshape(b_n, n0)
+                pw_b = _welch_df_pval_batch(U, idx1_b, idx0_b, n0, n1)
+                lt = pw_b < lo[None, :]
+                le = pw_b <= hi[None, :]
+                bs_acc += np.sum(lt, axis=0, dtype=np.uint64)
+                bt_acc += np.sum(le & ~lt, axis=0, dtype=np.uint64)
+            bs_acc *= scale_mult
+            bt_acc *= scale_mult
             denom = float(full_comb)
             p_ex = np.clip((bs_acc + bt_acc) / denom, 0.0, 1.0)
             p_md = np.clip((bs_acc + 0.5 * bt_acc) / denom, 0.0, 1.0)
         else:
             rng = np.random.default_rng(seed)
-            for _ in range(max_perms):
-                sub = rng.choice(N, size=n1, replace=False)
-                pw = _welch_df_pval_for_split(U, sub, n0, n1)
-                lt = pw < lo
-                le = pw <= hi
-                bs_acc += lt.astype(np.uint64)
-                bt_acc += (le & ~lt).astype(np.uint64)
+            done = 0
+            while done < max_perms:
+                b_n = min(batch_sz, max_perms - done)
+                perm_b = np.argpartition(rng.random((b_n, N)), n1, axis=1)
+                idx1_b = perm_b[:, :n1]
+                idx0_b = perm_b[:, n1:]
+                pw_b = _welch_df_pval_batch(U, idx1_b, idx0_b, n0, n1)
+                lt = pw_b < lo[None, :]
+                le = pw_b <= hi[None, :]
+                bs_acc += np.sum(lt, axis=0, dtype=np.uint64)
+                bt_acc += np.sum(le & ~lt, axis=0, dtype=np.uint64)
+                done += b_n
             denom = float(max_perms + 1)
             p_ex = np.clip((bs_acc + bt_acc + 1.0) / denom, 0.0, 1.0)
             p_md = np.clip((bs_acc + 0.5 * (bt_acc + 1.0)) / denom, 0.0, 1.0)
@@ -2449,7 +2528,11 @@ def leave_one_donor_out(
         Leave-one-out p-value engine. For sign-flip designs, ``"auto"`` uses
         exact Gray-code sign-flip when ``P - 1 <= 18`` and ``2^(P-2) <= max_flips``,
         else ``"spa"``. For two-arm designs (when ``arm_labels`` is set or
-        ``design_type == "two_arm"``), uses ``exact_perm_2arm_cr2``.
+        ``design_type == "two_arm"``), ``"auto"`` uses exact permutation via
+        ``exact_perm_2arm_cr2`` when ``C(P - 1, min(n0_sub, n1_sub)) <= max_flips``,
+        and switches to analytical Welch-Satterthwaite / Student-t p-values when
+        exact enumeration exceeds ``max_flips`` (pass ``method="exact"`` to force
+        per-donor Monte Carlo permutations).
     arm_labels : sequence or ndarray of length ``P``, optional
         Binary arm labels for two-arm jackknife.
     max_flips : int, default 131072
@@ -2478,6 +2561,17 @@ def leave_one_donor_out(
     """
     if method not in ("auto", "exact", "spa", "param"):
         raise ValueError(f"method must be 'auto', 'exact', 'spa', or 'param', got {method!r}.")
+    _validate_fit_params(n_threads=n_threads)
+    max_flips_i = _validate_positive_int("max_flips", max_flips)
+    seed_i = _validate_seed(seed)
+    backend = _validate_backend(backend)
+    if isinstance(studentized, (bool, np.bool_)):
+        stud_mode: bool | str = bool(studentized)
+    elif studentized == "auto":
+        stud_mode = "auto"
+    else:
+        raise ValueError(f"studentized must be True, False, or 'auto', got {studentized!r}.")
+
     s_soa, is_1d = _extract_scores_soa(scores_or_evidence, scores_layout=scores_layout)
     P, G = s_soa.shape
 
@@ -2605,8 +2699,87 @@ def leave_one_donor_out(
             stat_d[zero_se_nz] = np.copysign(np.inf, diff_tot[zero_se_nz])
             stat_d[~sub_valid] = np.nan
             loo_stat[d, :] = stat_d
-            if method == "param":
-                if n0_sub + n1_sub > 2:
+            k_sm_sub = min(n0_sub, n1_sub)
+            n_sub_tot = n0_sub + n1_sub
+            if stud_mode is True and k_sm_sub < 2:
+                raise ValueError(
+                    f"studentized=True requires at least 2 observations per arm after "
+                    f"leave-one-donor-out (min(n0, n1) >= 2); got n0={n0_sub}, n1={n1_sub}."
+                )
+            use_welch_loo = (
+                (stud_mode is True and k_sm_sub >= 2)
+                or (stud_mode == "auto" and n1_sub != n0_sub and k_sm_sub >= 3)
+            )
+            use_analytical = (method == "param")
+            if method == "auto":
+                if n_sub_tot <= 66 or k_sm_sub <= 4:
+                    use_analytical = math.comb(n_sub_tot, k_sm_sub) > max_flips_i
+                else:
+                    rc_c = 1
+                    for ci in range(1, k_sm_sub + 1):
+                        rc_c = (rc_c * (n_sub_tot - k_sm_sub + ci)) // ci
+                        if rc_c > max_flips_i:
+                            use_analytical = True
+                            break
+            p_welch_cached: np.ndarray | None = None
+            if use_welch_loo and n0_sub >= 2 and n1_sub >= 2:
+                p_w = np.full(G, np.nan, dtype=np.float64)
+                se_w = np.full(G, np.nan, dtype=np.float64)
+                st_w = np.full(G, np.nan, dtype=np.float64)
+                if np.any(sub_valid):
+                    v_idx = np.flatnonzero(sub_valid)
+                    sv_mat = sub_safe[:, v_idx]
+                    mx_v = np.max(np.abs(sv_mat), axis=0)
+                    _, ex_v = np.frexp(np.where(mx_v > 0.0, mx_v, 1.0))
+                    uv = np.ldexp(sv_mat, -ex_v[None, :])
+                    uv = uv - np.mean(uv, axis=0, keepdims=True)
+                    m_uv = np.max(np.abs(uv), axis=0)
+                    act_v = m_uv > 0.0
+                    p_sub = np.ones(v_idx.size, dtype=np.float64)
+                    se_sub = np.zeros(v_idx.size, dtype=np.float64)
+                    st_sub = np.zeros(v_idx.size, dtype=np.float64)
+                    if np.any(act_v):
+                        _, ex_c = np.frexp(m_uv[act_v])
+                        U_v = np.ldexp(uv[:, act_v], -ex_c[None, :])
+                        i1_sub = np.flatnonzero(sub_arm == 1)
+                        i0_sub = np.flatnonzero(sub_arm == 0)
+                        u1_w = U_v[i1_sub, :]
+                        u0_w = U_v[i0_sub, :]
+                        m1_w = np.mean(u1_w, axis=0)
+                        m0_w = np.mean(u0_w, axis=0)
+                        d1_w = u1_w - m1_w[None, :]
+                        d0_w = u0_w - m0_w[None, :]
+                        v1_w = np.sum(d1_w * d1_w, axis=0) / float(n1_sub - 1)
+                        v0_w = np.sum(d0_w * d0_w, axis=0) / float(n0_sub - 1)
+                        a1_w = v1_w / float(n1_sub)
+                        a0_w = v0_w / float(n0_sub)
+                        vd_w = a1_w + a0_w
+                        diff_w = m1_w - m0_w
+                        se_unit_w = np.sqrt(np.maximum(vd_w, 0.0))
+                        scale_exp_w = ex_v[act_v] + ex_c
+                        se_sub[act_v] = np.ldexp(se_unit_w, scale_exp_w)
+                        pos_w = se_unit_w > 0.0
+                        st_a = np.zeros(U_v.shape[1], dtype=np.float64)
+                        with np.errstate(over="ignore", under="ignore"):
+                            st_a[pos_w] = diff_w[pos_w] / se_unit_w[pos_w]
+                        zero_nz_w = (~pos_w) & (diff_w != 0.0)
+                        st_a[zero_nz_w] = np.copysign(np.inf, diff_w[zero_nz_w])
+                        st_sub[act_v] = st_a
+                        if use_analytical:
+                            p_sub[act_v] = _welch_df_pval_for_split(U_v, i1_sub, n0_sub, n1_sub)
+                    p_w[v_idx] = p_sub
+                    se_w[v_idx] = se_sub
+                    st_w[v_idx] = st_sub
+                loo_se[d, :] = se_w
+                loo_stat[d, :] = st_w
+                p_welch_cached = p_w
+            if use_analytical:
+                # Analytical two-arm LOO (method='param', or method='auto' when exact
+                # combinations exceed max_flips): Welch-Satterthwaite when studentized
+                # is active, pooled Student-t otherwise.
+                if p_welch_cached is not None:
+                    loo_p[d, :] = p_welch_cached
+                elif n0_sub + n1_sub > 2:
                     loo_p[d, :] = t_sf_two_sided(stat_d, float(n0_sub + n1_sub - 2))
                 else:
                     loo_p[d, sub_valid] = 1.0
@@ -2614,11 +2787,11 @@ def leave_one_donor_out(
                 res_d = exact_perm_2arm_cr2(
                     sub_s,
                     sub_arm,
-                    max_perms=max_flips,
-                    seed=seed,
+                    max_perms=max_flips_i,
+                    seed=seed_i,
                     n_threads=n_threads,
                     backend=backend,
-                    studentized=studentized,
+                    studentized=stud_mode,
                 )
                 loo_p[d, :] = res_d["p_exact"]
     else:
@@ -2648,7 +2821,7 @@ def leave_one_donor_out(
         p_sub = P - 1
         eff_method = method
         if eff_method == "auto":
-            if p_sub <= _MAX_EXACT_SIGNFLIP_P and (1 << (p_sub - 1)) <= max_flips:
+            if p_sub <= _MAX_EXACT_SIGNFLIP_P and (1 << (p_sub - 1)) <= max_flips_i:
                 eff_method = "exact"
             else:
                 eff_method = "spa"
@@ -2689,8 +2862,8 @@ def leave_one_donor_out(
             if eff_method == "exact":
                 res_all = exact_signflip_cr2(
                     stacked,
-                    max_flips=max_flips,
-                    seed=seed,
+                    max_flips=max_flips_i,
+                    seed=seed_i,
                     n_threads=n_threads,
                     backend=backend,
                 )

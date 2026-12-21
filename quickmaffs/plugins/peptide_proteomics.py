@@ -8245,31 +8245,84 @@ def build_proteomics_donor_evidence(
         obs = np.isfinite(Y_arr)
         r_ng = np.zeros((N, G), dtype=np.float64)
         has_det = (alpha_s is not None) and (beta_s is not None) and (pi0_s is not None)
-        sig_fallback_arr: np.ndarray | None = None
-        if sigma_per_protein is None and has_det:
-            assert alpha_s is not None and beta_s is not None and pi0_s is not None
-            sig_fallback_arr = compute_gh_mnar_null_fisher_info(
-                Y_arr, alpha_s, beta_s, pi0_s, link=gh_link
-            )["sigma0"]
-        for g in range(G):
-            og = obs[g]
-            if int(np.sum(og)) < 2:
-                continue
-            if sigma_per_protein is not None and math.isfinite(float(sigma_per_protein[g])) and float(sigma_per_protein[g]) > 0.0:
-                sig_g = float(sigma_per_protein[g])
-            elif sig_fallback_arr is not None and math.isfinite(float(sig_fallback_arr[g])) and float(sig_fallback_arr[g]) > 0.0:
-                sig_g = float(sig_fallback_arr[g])
-            else:
-                sig_g = max(float(np.std(Y_arr[g, og])), 1e-2)
-            r_ng[:, g] = _fit_joint_null_scores_row(
-                Y_arr[g],
-                Q_null,
-                sig_g,
-                alpha_s if has_det else None,
-                beta_s if has_det else None,
-                pi0_s if has_det else None,
-                link=gh_link,
-            )
+        if not has_det:
+            # Fast exact vectorized OLS null-score path grouped by missingness pattern
+            # (eliminates O(G) per-protein Python SVDs on complete-case matrices).
+            pat_groups: dict[bytes, list[int]] = {}
+            n_obs_g = np.sum(obs, axis=1)
+            for g in np.flatnonzero(n_obs_g >= 2):
+                pat_groups.setdefault(obs[int(g)].tobytes(), []).append(int(g))
+            r0 = int(Q_null.shape[1])
+            for g_list in pat_groups.values():
+                g_arr = np.asarray(g_list, dtype=np.intp)
+                og = obs[g_list[0]]
+                if r0 > 0:
+                    Qn_obs = Q_null[og]
+                    _, s_q, vt_q = np.linalg.svd(Qn_obs, full_matrices=(Qn_obs.shape[0] < r0))
+                    s_max = float(s_q[0]) if s_q.size > 0 else 0.0
+                    keep_q = np.zeros(r0, dtype=bool)
+                    if s_q.size > 0:
+                        keep_q[: s_q.size] = s_q > 1e-10 * max(s_max, 1.0)
+                    if not np.all(keep_q):
+                        unobs_proj = Q_null @ vt_q[~keep_q].T
+                        active_run = np.sum(unobs_proj * unobs_proj, axis=1) < 1e-8
+                        Qn_act = (
+                            Q_null @ vt_q[keep_q].T
+                            if np.any(keep_q)
+                            else np.empty((N, 0), dtype=np.float64)
+                        )
+                    else:
+                        active_run = np.ones(N, dtype=bool)
+                        Qn_act = Q_null
+                else:
+                    active_run = np.ones(N, dtype=bool)
+                    Qn_act = Q_null
+                obs_a = og & active_run
+                if not np.any(obs_a):
+                    continue
+                Y_sub = Y_arr[g_arr][:, obs_a]  # (K, n_a)
+                if sigma_per_protein is not None:
+                    sig_raw = np.asarray(sigma_per_protein, dtype=np.float64)[g_arr]
+                    sig_std = np.maximum(np.std(Y_arr[g_arr][:, og], axis=1), 1e-2)
+                    sig_vec = np.where(np.isfinite(sig_raw) & (sig_raw > 0.0), sig_raw, sig_std)
+                else:
+                    sig_vec = np.maximum(np.std(Y_arr[g_arr][:, og], axis=1), 1e-2)
+                sig_eff = np.maximum(sig_vec, 1e-4)
+                inv_s2 = 1.0 / (sig_eff * sig_eff)
+                r_act = int(Qn_act.shape[1])
+                if r_act > 0:
+                    Qa_obs = Qn_act[obs_a]
+                    g0_mat, _, _, _ = np.linalg.lstsq(Qa_obs, Y_sub.T, rcond=None)
+                    resid_mat = Y_sub.T - (Qa_obs @ g0_mat)
+                else:
+                    resid_mat = Y_sub.T
+                r_ng[np.ix_(obs_a, g_arr)] = resid_mat * inv_s2[None, :]
+        else:
+            sig_fallback_arr: np.ndarray | None = None
+            if sigma_per_protein is None:
+                assert alpha_s is not None and beta_s is not None and pi0_s is not None
+                sig_fallback_arr = compute_gh_mnar_null_fisher_info(
+                    Y_arr, alpha_s, beta_s, pi0_s, link=gh_link
+                )["sigma0"]
+            for g in range(G):
+                og = obs[g]
+                if int(np.sum(og)) < 2:
+                    continue
+                if sigma_per_protein is not None and math.isfinite(float(sigma_per_protein[g])) and float(sigma_per_protein[g]) > 0.0:
+                    sig_g = float(sigma_per_protein[g])
+                elif sig_fallback_arr is not None and math.isfinite(float(sig_fallback_arr[g])) and float(sig_fallback_arr[g]) > 0.0:
+                    sig_g = float(sig_fallback_arr[g])
+                else:
+                    sig_g = max(float(np.std(Y_arr[g, og])), 1e-2)
+                r_ng[:, g] = _fit_joint_null_scores_row(
+                    Y_arr[g],
+                    Q_null,
+                    sig_g,
+                    alpha_s,
+                    beta_s,
+                    pi0_s,
+                    link=gh_link,
+                )
 
     fids = tuple(f"protein_{g}" for g in range(G)) if feature_ids is None else tuple(str(f) for f in feature_ids)
     obs_mat = np.isfinite(Y_arr)
@@ -8281,22 +8334,32 @@ def build_proteomics_donor_evidence(
         P_cl = int(uniq_cl.size)
         scores_pg = np.zeros((P_cl, G), dtype=np.float64)
         n_obs_pg = np.zeros((P_cl, G), dtype=np.int64)
-        H0_mat = (Q_null @ Q_null.T) if Q_null.shape[1] > 0 else np.zeros((N, N), dtype=np.float64)
+        r0_cl = int(Q_null.shape[1])
         for d in range(P_cl):
             dm = inv_cl == d
             idx_d = np.flatnonzero(dm)
             nd = int(idx_d.size)
-            if nd == 1:
-                h_d = float(H0_mat[idx_d[0], idx_d[0]])
-                cr2_d = 1.0 / math.sqrt(max(1.0 - h_d, 1e-4))
-                scores_pg[d] = (v_c[idx_d[0]] * cr2_d) * r_ng[idx_d[0]]
+            w_d = v_c[idx_d]
+            if r0_cl == 0:
+                eff_w = w_d
+            elif nd == 1:
+                q_row = Q_null[idx_d[0]]
+                h_d = float(np.dot(q_row, q_row))
+                eff_w = w_d / math.sqrt(max(1.0 - h_d, 1e-4))
             else:
-                M_dd = np.eye(nd, dtype=np.float64) - H0_mat[np.ix_(idx_d, idx_d)]
-                M_dd = 0.5 * (M_dd + M_dd.T)
-                ev_d, evec_d = np.linalg.eigh(M_dd)
-                inv_sqrt_ev = 1.0 / np.sqrt(np.maximum(ev_d, 1e-4))
-                A_d = (evec_d * inv_sqrt_ev[None, :]) @ evec_d.T
-                scores_pg[d] = (v_c[idx_d] @ A_d) @ r_ng[idx_d]
+                # Exact thin-SVD rank-r0 identity for (I_nd - Q_d Q_d^T)^{-1/2}:
+                # avoids O(nd^3) eigh and O(N^2) H0_mat on large clusters (e.g. nd=763, r0=1).
+                Q_d = Q_null[idx_d]
+                U_d, s_d, _ = np.linalg.svd(Q_d, full_matrices=False)
+                k_m = s_d > 1e-12
+                if np.any(k_m):
+                    Uk = U_d[:, k_m]
+                    sk = s_d[k_m]
+                    delta_ev = (1.0 / np.sqrt(np.maximum(1.0 - sk * sk, 1e-4))) - 1.0
+                    eff_w = w_d + ((w_d @ Uk) * delta_ev) @ Uk.T
+                else:
+                    eff_w = w_d
+            scores_pg[d] = eff_w @ r_ng[idx_d]
             n_obs_pg[d] = np.sum(obs_mat[:, dm], axis=1)
         return DonorEvidence(
             donor_ids=tuple(str(u) for u in uniq_cl.tolist()),

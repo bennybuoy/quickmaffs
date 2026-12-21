@@ -863,6 +863,64 @@ class ChunkedCSRStream:
         if not h5_path.is_file():
             raise FileNotFoundError(f"h5ad file not found: {h5_path}")
 
+        def _resolve_legacy_cats(obs_grp: Any, item: Any, col: str, cat_cache: dict[str, np.ndarray]) -> np.ndarray | None:
+            cats = cat_cache.get(col)
+            if cats is not None:
+                return cats
+            cat_ds = None
+            if "categories" in item.attrs:
+                ref = item.attrs["categories"]
+                if isinstance(ref, h5py.Reference) and ref:
+                    cat_ds = obs_grp.file[ref]
+                elif isinstance(ref, (str, bytes, np.bytes_)):
+                    ref_name = ref.decode("utf-8") if isinstance(ref, (bytes, np.bytes_)) else str(ref)
+                    if "__categories" in obs_grp and isinstance(obs_grp["__categories"], h5py.Group) and ref_name in obs_grp["__categories"]:
+                        cat_ds = obs_grp["__categories"][ref_name]
+                    elif ref_name in obs_grp and ref_name != col:
+                        cat_ds = obs_grp[ref_name]
+            if cat_ds is None and "__categories" in obs_grp and isinstance(obs_grp["__categories"], h5py.Group):
+                if col in obs_grp["__categories"]:
+                    cat_ds = obs_grp["__categories"][col]
+            if cat_ds is None:
+                return None
+            cats = _decode_h5_strings(np.asarray(cat_ds[:]))
+            cat_cache[col] = cats
+            return cats
+
+        def _decode_cat_codes(cats: np.ndarray, raw_codes: np.ndarray, col: str) -> np.ndarray:
+            if cats.ndim != 1 or raw_codes.ndim != 1:
+                raise ValueError(
+                    f"HDF5 categorical /obs/{col!r} must have 1-D codes and categories."
+                )
+            if (
+                not np.issubdtype(raw_codes.dtype, np.integer)
+                or np.issubdtype(raw_codes.dtype, np.bool_)
+            ):
+                raise ValueError(
+                    f"HDF5 categorical /obs/{col!r} codes must have an integer dtype, got {raw_codes.dtype}."
+                )
+            if raw_codes.size == 0:
+                return np.empty(raw_codes.shape, dtype=(cats.dtype if cats.size > 0 else object))
+            if raw_codes.dtype.kind == "u":
+                if bool(np.any(raw_codes >= np.uint64(cats.size))):
+                    raise ValueError(
+                        f"HDF5 categorical /obs/{col!r} contains out-of-range codes >= {cats.size}."
+                    )
+                codes = raw_codes.astype(np.int64)
+            else:
+                codes = raw_codes.astype(np.int64, copy=False)
+                if bool(np.any(codes >= cats.size)):
+                    raise ValueError(
+                        f"HDF5 categorical /obs/{col!r} contains out-of-range codes >= {cats.size}."
+                    )
+            valid_c = codes >= 0
+            if bool(np.all(valid_c)):
+                return cats[codes]
+            out_obj = np.full(codes.shape, None, dtype=object)
+            if bool(np.any(valid_c)):
+                out_obj[valid_c] = cats[codes[valid_c]].astype(object)
+            return out_obj
+
         def _read_obs_slice(
             obs_grp: Any, col: str, s: int, e: int, cat_cache: dict[str, np.ndarray]
         ) -> np.ndarray:
@@ -874,38 +932,7 @@ class ChunkedCSRStream:
                         cats = _decode_h5_strings(np.asarray(item["categories"][:]))
                         cat_cache[col] = cats
                     raw_codes = np.asarray(item["codes"][s:e])
-                    if cats.ndim != 1 or raw_codes.ndim != 1:
-                        raise ValueError(
-                            f"HDF5 categorical /obs/{col!r} must have 1-D codes and categories."
-                        )
-                    if (
-                        not np.issubdtype(raw_codes.dtype, np.integer)
-                        or np.issubdtype(raw_codes.dtype, np.bool_)
-                    ):
-                        raise ValueError(
-                            f"HDF5 categorical /obs/{col!r} codes must have an integer dtype, got {raw_codes.dtype}."
-                        )
-                    if raw_codes.size == 0:
-                        return np.empty(raw_codes.shape, dtype=(cats.dtype if cats.size > 0 else object))
-                    if raw_codes.dtype.kind == "u":
-                        if bool(np.any(raw_codes >= np.uint64(cats.size))):
-                            raise ValueError(
-                                f"HDF5 categorical /obs/{col!r} contains out-of-range codes >= {cats.size}."
-                            )
-                        codes = raw_codes.astype(np.int64)
-                    else:
-                        codes = raw_codes.astype(np.int64, copy=False)
-                        if bool(np.any(codes >= cats.size)):
-                            raise ValueError(
-                                f"HDF5 categorical /obs/{col!r} contains out-of-range codes >= {cats.size}."
-                            )
-                    valid_c = codes >= 0
-                    if bool(np.all(valid_c)):
-                        return cats[codes]
-                    out_obj = np.full(codes.shape, None, dtype=object)
-                    if bool(np.any(valid_c)):
-                        out_obj[valid_c] = cats[codes[valid_c]].astype(object)
-                    return out_obj
+                    return _decode_cat_codes(cats, raw_codes, col)
                 if "values" in item and "mask" in item:
                     vals = _decode_h5_strings(np.asarray(item["values"][s:e]))
                     mask = np.asarray(item["mask"][s:e], dtype=bool)
@@ -937,6 +964,11 @@ class ChunkedCSRStream:
                 raise ValueError(
                     f"Unsupported HDF5 group encoding for /obs/{col!r}: keys={sorted(item.keys())}."
                 )
+            # Legacy AnnData <= 0.7 categorical dataset (integer codes + attr['categories'] ref or /obs/__categories/<col>)
+            if np.issubdtype(item.dtype, np.integer) and not np.issubdtype(item.dtype, np.bool_):
+                legacy_cats = _resolve_legacy_cats(obs_grp, item, col, cat_cache)
+                if legacy_cats is not None:
+                    return _decode_cat_codes(legacy_cats, np.asarray(item[s:e]), col)
             return _decode_h5_strings(np.asarray(item[s:e]))
 
         def _decode_attr_str(val: Any) -> str:
@@ -1089,6 +1121,29 @@ class ChunkedCSRStream:
                         resolved_x_path = "raw/X"
                 except Exception:
                     pass
+            if (not is_raw_x) and ("raw/X" in f) and n_cells_tot > 0:
+                has_noncount_x = False
+                try:
+                    if is_sparse_h5 and "data" in x_node:
+                        sample_vals = np.asarray(x_node["data"][: min(4096, int(x_node["data"].shape[0]))], dtype=np.float64)
+                    else:
+                        sample_vals = np.asarray(x_node[: min(32, n_cells_tot), : min(256, n_genes_tot)], dtype=np.float64).ravel()
+                    fin_sv = sample_vals[np.isfinite(sample_vals)]
+                    has_noncount_x = fin_sv.size > 0 and (
+                        bool(np.any(fin_sv < 0.0))
+                        or bool(np.any(np.abs(fin_sv - np.rint(fin_sv)) > 1e-6))
+                    )
+                except Exception:
+                    has_noncount_x = False
+                if has_noncount_x:
+                    warnings.warn(
+                        f"Matrix {x_key!r} in {h5_path.name} contains negative or non-integer values "
+                        f"while '/raw/X' is present (common in CELLxGENE atlases where '/X' holds "
+                        f"log-normalized or scaled HVGs). Pass x_key='raw/X' for raw count modeling.",
+                        UserWarning,
+                        stacklevel=2,
+                    )
+
             if gene_ids is None:
                 if is_raw_x:
                     if "raw/var" in f:
@@ -4110,7 +4165,7 @@ def run_streaming_pseudobulk_cr2(
     use_native: bool = True,
     compute_spa: bool = True,
     compute_el_spa: bool = True,
-    compute_exact: bool = True,
+    compute_exact: bool | str = True,
     max_flips: int = 131072,
     seed: int = 0,
     gene_ids: Sequence[str] | None = None,
@@ -4956,6 +5011,7 @@ def run_streaming_pseudobulk_cr2(
             },
         )
 
+    skip_large_mc = False
     if np.any(testable):
         if compute_spa:
             spa_ev = evidence if r_kind == "within_donor_paired" else evidence_cr2
@@ -4984,23 +5040,55 @@ def run_streaming_pseudobulk_cr2(
             )
         if compute_exact:
             if r_kind == "donor_two_arm":
-                ex_res = exact_perm_2arm_cr2(
-                    evidence,
-                    evidence.arm_labels,
-                    max_perms=max_flips,
-                    seed=seed,
-                    n_threads=n_threads,
-                )
-                p_exact = np.where(
-                    testable,
-                    np.clip(np.asarray(ex_res["p_exact"], dtype=np.float64), 0.0, 1.0),
-                    p_exact,
-                )
-                p_mid = np.where(
-                    testable,
-                    np.clip(np.asarray(ex_res["p_mid"], dtype=np.float64), 0.0, 1.0),
-                    p_mid,
-                )
+                force_ex = isinstance(compute_exact, str) and str(compute_exact).strip().lower() == "force"
+                arm_m = np.asarray(evidence.arm_labels, dtype=np.bool_)
+                n1_e = int(np.sum(arm_m))
+                n0_e = int(arm_m.size) - n1_e
+                k_sm_e = min(n0_e, n1_e)
+                n_tot_e = n0_e + n1_e
+                if (not force_ex) and (n1_e != n0_e) and (k_sm_e >= 3) and (int(G) > 500):
+                    comb_big = False
+                    if n_tot_e <= 66 or k_sm_e <= 4:
+                        comb_big = math.comb(n_tot_e, k_sm_e) > int(max_flips)
+                    else:
+                        rc_e = 1
+                        for ci in range(1, k_sm_e + 1):
+                            rc_e = (rc_e * (n_tot_e - k_sm_e + ci)) // ci
+                            if rc_e > int(max_flips):
+                                comb_big = True
+                                break
+                    if comb_big:
+                        skip_large_mc = True
+                        warnings.warn(
+                            f"run_streaming_pseudobulk_cr2 skipped full-transcriptome studentized two-arm "
+                            f"Monte Carlo permutation (G={G}, arms={n1_e} vs {n0_e}, max_flips={max_flips}) "
+                            "to avoid multi-minute Python MC overhead; use p_el_spa for genome-wide exact "
+                            "calibration and generate_streaming_feature_receipt() for per-gene receipts "
+                            "(or pass compute_exact='force' to run MC across all genes).",
+                            UserWarning,
+                            stacklevel=2,
+                        )
+                if skip_large_mc:
+                    p_exact = np.full(G, np.nan, dtype=np.float64)
+                    p_mid = np.full(G, np.nan, dtype=np.float64)
+                else:
+                    ex_res = exact_perm_2arm_cr2(
+                        evidence,
+                        evidence.arm_labels,
+                        max_perms=max_flips,
+                        seed=seed,
+                        n_threads=n_threads,
+                    )
+                    p_exact = np.where(
+                        testable,
+                        np.clip(np.asarray(ex_res["p_exact"], dtype=np.float64), 0.0, 1.0),
+                        p_exact,
+                    )
+                    p_mid = np.where(
+                        testable,
+                        np.clip(np.asarray(ex_res["p_mid"], dtype=np.float64), 0.0, 1.0),
+                        p_mid,
+                    )
             elif r_kind == "within_donor_paired":
                 ex_res = exact_signflip_cr2(evidence, max_flips=max_flips, seed=seed, n_threads=n_threads)
                 p_exact = np.where(
@@ -5032,6 +5120,7 @@ def run_streaming_pseudobulk_cr2(
     res["p_el_spa"] = p_el_spa
     res["p_exact"] = p_exact
     res["p_mid"] = p_mid
+    res["exact_skipped"] = bool(skip_large_mc)
     res["testable"] = testable
     res["n_clusters"] = int(len(donor_labels))
     res["n_cells_streamed"] = int(n_cells_streamed)
@@ -5101,7 +5190,7 @@ def run_streaming_cell_cr2(
     stefanski_boos: bool = True,
     compute_spa: bool = True,
     compute_el_spa: bool = True,
-    compute_exact: bool = True,
+    compute_exact: bool | str = True,
     max_flips: int = 131072,
     seed: int = 0,
     n_threads: int = 0,
@@ -7403,6 +7492,7 @@ def run_streaming_cell_cr2(
         if r_kind == "unsupported"
         else np.where(invalid_input, np.nan, 1.0)
     )
+    skip_large_mc_c = False
     if np.any(testable):
         if compute_spa:
             spa_ev = evidence if r_kind == "within_donor_paired" else evidence_cr2
@@ -7429,23 +7519,55 @@ def run_streaming_cell_cr2(
             )
         if compute_exact:
             if r_kind == "donor_two_arm":
-                ex_res = exact_perm_2arm_cr2(
-                    evidence,
-                    evidence.arm_labels,
-                    max_perms=max_flips,
-                    seed=seed,
-                    n_threads=n_threads,
-                )
-                p_exact = np.where(
-                    testable,
-                    np.clip(np.asarray(ex_res["p_exact"], dtype=np.float64), 0.0, 1.0),
-                    p_exact,
-                )
-                p_mid = np.where(
-                    testable,
-                    np.clip(np.asarray(ex_res["p_mid"], dtype=np.float64), 0.0, 1.0),
-                    p_mid,
-                )
+                force_ex_c = isinstance(compute_exact, str) and str(compute_exact).strip().lower() == "force"
+                arm_mc = np.asarray(evidence.arm_labels, dtype=np.bool_)
+                n1_ec = int(np.sum(arm_mc))
+                n0_ec = int(arm_mc.size) - n1_ec
+                k_sm_ec = min(n0_ec, n1_ec)
+                n_tot_ec = n0_ec + n1_ec
+                if (not force_ex_c) and (n1_ec != n0_ec) and (k_sm_ec >= 3) and (int(G) > 500):
+                    comb_big_c = False
+                    if n_tot_ec <= 66 or k_sm_ec <= 4:
+                        comb_big_c = math.comb(n_tot_ec, k_sm_ec) > int(max_flips)
+                    else:
+                        rc_ec = 1
+                        for ci in range(1, k_sm_ec + 1):
+                            rc_ec = (rc_ec * (n_tot_ec - k_sm_ec + ci)) // ci
+                            if rc_ec > int(max_flips):
+                                comb_big_c = True
+                                break
+                    if comb_big_c:
+                        skip_large_mc_c = True
+                        warnings.warn(
+                            f"run_streaming_cell_cr2 skipped full-transcriptome studentized two-arm "
+                            f"Monte Carlo permutation (G={G}, arms={n1_ec} vs {n0_ec}, max_flips={max_flips}) "
+                            "to avoid multi-minute Python MC overhead; use p_el_spa for genome-wide exact "
+                            "calibration and generate_streaming_feature_receipt() for per-gene receipts "
+                            "(or pass compute_exact='force' to run MC across all genes).",
+                            UserWarning,
+                            stacklevel=2,
+                        )
+                if skip_large_mc_c:
+                    p_exact = np.full(G, np.nan, dtype=np.float64)
+                    p_mid = np.full(G, np.nan, dtype=np.float64)
+                else:
+                    ex_res = exact_perm_2arm_cr2(
+                        evidence,
+                        evidence.arm_labels,
+                        max_perms=max_flips,
+                        seed=seed,
+                        n_threads=n_threads,
+                    )
+                    p_exact = np.where(
+                        testable,
+                        np.clip(np.asarray(ex_res["p_exact"], dtype=np.float64), 0.0, 1.0),
+                        p_exact,
+                    )
+                    p_mid = np.where(
+                        testable,
+                        np.clip(np.asarray(ex_res["p_mid"], dtype=np.float64), 0.0, 1.0),
+                        p_mid,
+                    )
             elif r_kind == "within_donor_paired":
                 ex_res = exact_signflip_cr2(evidence, max_flips=max_flips, seed=seed, n_threads=n_threads)
                 p_exact = np.where(
@@ -7521,6 +7643,7 @@ def run_streaming_cell_cr2(
         "p_el_spa": p_el_spa,
         "p_exact": p_exact,
         "p_mid": p_mid,
+        "exact_skipped": bool(skip_large_mc_c),
         "phi_group": phi_group,
         "testable": testable,
         "converged": converged,

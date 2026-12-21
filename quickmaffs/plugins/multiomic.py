@@ -564,14 +564,18 @@ def _extract_modality(rec: Mapping[str, object], name: str) -> dict[str, Any]:
             except ValueError:
                 precomp_gamma = None
 
-    # testable resolution: testable -> valid_protein -> fit["testable"]
+    # testable resolution: testable -> valid_protein (& converged) -> fit["testable"]
     t_raw = rec.get("testable")
+    t_from_valid_prot = False
     if t_raw is None:
         t_raw = rec.get("valid_protein")
+        t_from_valid_prot = t_raw is not None
     if t_raw is None and nested_fit is not None:
         t_raw = nested_fit.get("testable")
     if t_raw is not None:
         testable = _validate_bool_mask(t_raw, f"modality '{name}' testable", G).copy()
+        if t_from_valid_prot and rec.get("converged") is not None:
+            testable &= _validate_bool_mask(rec["converged"], f"modality '{name}' converged", G)
     else:
         testable = np.ones(G, dtype=bool)
 
@@ -596,10 +600,12 @@ def _extract_modality(rec: Mapping[str, object], name: str) -> dict[str, Any]:
             & (df > 0.0)
         )
 
-    # gene_ids resolution: gene_ids -> genes
+    # gene_ids resolution: gene_ids -> genes -> feature_ids
     g_raw = rec.get("gene_ids")
     if g_raw is None:
         g_raw = rec.get("genes")
+    if g_raw is None:
+        g_raw = rec.get("feature_ids")
     if g_raw is not None:
         gene_ids = identifier_values(g_raw, f"modality '{name}' gene_ids")
         if len(gene_ids) != G:

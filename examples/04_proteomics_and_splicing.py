@@ -143,7 +143,7 @@ def main() -> None:
         design_spl,
         "~ genotype",
         contrast=("genotype", "sf3b1_mut", "wt"),
-        cluster_ids=intron_clusters,
+        intron_cluster_ids=intron_clusters,
         return_donor_evidence=True,
     )
 

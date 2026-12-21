@@ -3091,42 +3091,48 @@ def run_streaming_manifold_h5ad(
         if embedding_loaded is not None:
             embedding_loaded = embedding_loaded[mask_bool]
         X_arr = np.asarray(X, dtype=np.float64)
-        uniq_full, _ = factor_ids(donor_vals_full, "donor_ids")
-        is_df_donor = False
-        if X_arr.ndim == 2 and X_arr.shape[0] == len(uniq_full) and hasattr(X, "index") and hasattr(X, "loc"):
-            try:
-                idx_vals = list(X.index)
-                uniq_list = list(uniq_full)
-                is_df_donor = set(uniq_list).issubset(set(idx_vals)) or set(str(u) for u in uniq_list).issubset(
-                    set(str(v) for v in idx_vals)
-                )
-            except Exception:
-                is_df_donor = False
-        if X_arr.ndim == 2 and X_arr.shape[0] == n_cells_tot and not (n_cells_tot == len(uniq_full) and is_df_donor):
-            X_pass = X_arr[mask_bool]
-            design_is_donor_level = False
-        elif X_arr.ndim == 2 and X_arr.shape[0] == len(uniq_full):
-            # Remap donor-level X cleanly to surviving donor order and lock donor-level semantics
-            if hasattr(X, "index") and hasattr(X, "loc"):
-                try:
-                    idx_vals = list(X.index)
-                    uniq_list = list(uniq_full)
-                    if set(uniq_list).issubset(set(idx_vals)):
-                        X_full_aligned = np.asarray(X.loc[uniq_list], dtype=np.float64)
-                    elif set(str(u) for u in uniq_list).issubset(set(str(v) for v in idx_vals)):
-                        str_map = {str(v): i for i, v in enumerate(idx_vals)}
-                        X_full_aligned = X_arr[[str_map[str(u)] for u in uniq_list]]
-                    else:
-                        X_full_aligned = X_arr
-                except Exception:
-                    X_full_aligned = X_arr
+        is_df = hasattr(X, "index") and hasattr(X, "loc")
+        if X_arr.ndim == 2:
+            if not is_df and X_arr.shape[0] == n_cells_tot:
+                X_pass = X_arr[mask_bool]
+                design_is_donor_level = False
             else:
-                X_full_aligned = X_arr
-            uniq_surv, _ = factor_ids(donor_vals, "donor_ids")
-            full_key_to_pos = {id_key(u): i for i, u in enumerate(uniq_full)}
-            surv_pos = [full_key_to_pos[id_key(u)] for u in uniq_surv]
-            X_pass = np.ascontiguousarray(X_full_aligned[surv_pos], dtype=np.float64)
-            design_is_donor_level = True
+                uniq_surv, _ = factor_ids(donor_vals, "donor_ids")
+                idx_vals = list(X.index) if is_df else None
+                surv_list = list(uniq_surv)
+                is_df_donor_idx = False
+                if is_df and idx_vals is not None:
+                    try:
+                        is_df_donor_idx = set(surv_list).issubset(set(idx_vals)) or set(
+                            str(u) for u in surv_list
+                        ).issubset(set(str(v) for v in idx_vals))
+                    except Exception:
+                        is_df_donor_idx = False
+                n_surv_cells = int(np.sum(mask_bool))
+                is_default_range_idx = type(getattr(X, "index", None)).__name__ == "RangeIndex"
+                is_1to1_donor_df = (
+                    is_df
+                    and is_df_donor_idx
+                    and (len(surv_list) == n_surv_cells)
+                    and not is_default_range_idx
+                )
+                if X_arr.shape[0] == n_cells_tot and not is_1to1_donor_df:
+                    X_pass = X_arr[mask_bool]
+                    design_is_donor_level = False
+                elif is_df and is_df_donor_idx and idx_vals is not None:
+                    if set(surv_list).issubset(set(idx_vals)):
+                        X_pass = np.ascontiguousarray(np.asarray(X.loc[surv_list], dtype=np.float64), dtype=np.float64)
+                    else:
+                        str_map = {str(v): i for i, v in enumerate(idx_vals)}
+                        X_pass = np.ascontiguousarray(X_arr[[str_map[str(u)] for u in surv_list]], dtype=np.float64)
+                    design_is_donor_level = True
+                else:
+                    uniq_full, _ = factor_ids(donor_vals_full, "donor_ids")
+                    if X_arr.shape[0] == len(uniq_full):
+                        full_key_to_pos = {id_key(u): i for i, u in enumerate(uniq_full)}
+                        surv_pos = [full_key_to_pos[id_key(u)] for u in uniq_surv]
+                        X_pass = np.ascontiguousarray(X_arr[surv_pos], dtype=np.float64)
+                        design_is_donor_level = True
 
     stream = _H5ADCellCSRStream(
         h5_path=h5_path,

@@ -3351,6 +3351,7 @@ def run_spatial_gradient_cr2(
             continue
 
         # Construct physical contrast vector t_m
+        pitch_b: float | None = None
         if contrast_kind == "niche_boundary":
             assert is_target_sub is not None
             it_m = is_target_sub[idx_b]
@@ -3369,6 +3370,7 @@ def run_spatial_gradient_cr2(
             t_lin_full[idx_b] = t_m
             signed_dist_full[idx_b] = sd_info["signed_distance"]
             L0_b = sd_info["decay_scale"]
+            pitch_b = float(sd_info["spot_pitch"])
         else:
             assert grad_sub is not None
             g_m = grad_sub[idx_b].astype(np.float64, copy=True)
@@ -3411,6 +3413,7 @@ def run_spatial_gradient_cr2(
             Q0_m,
             max_rank=matern_max_rank,
             length_scale_mult=matern_length_scale_mult,
+            spot_pitch=pitch_b,
             nystrom_threshold=nystrom_threshold,
             nystrom_landmarks=nystrom_landmarks,
             return_factor=(spectral_weighting == "matern"),
@@ -3931,6 +3934,7 @@ def run_spatial_multidf_spectral_cr2(
     signed_dist_full = np.full(N, np.nan, dtype=np.float64)
     block_t1d: list[np.ndarray | None] = [None] * n_blocks
     block_L0: list[float] = [float("nan")] * n_blocks
+    block_pitch: list[float | None] = [None] * n_blocks
     block_skip_reason: list[str | None] = [None] * n_blocks
 
     for b_idx, (d_idx, b_name, idx_b) in enumerate(block_defs):
@@ -3946,6 +3950,7 @@ def run_spatial_multidf_spectral_cr2(
             t_lin_full[idx_b] = sd_info["t_lin"]
             signed_dist_full[idx_b] = sd_info["signed_distance"]
             block_L0[b_idx] = sd_info["decay_scale"]
+            block_pitch[b_idx] = float(sd_info["spot_pitch"])
         elif contrast_kind == "continuous_gradient":
             assert grad_sub is not None
             g_m = grad_sub[idx_b].astype(np.float64, copy=True)
@@ -4141,6 +4146,7 @@ def run_spatial_multidf_spectral_cr2(
             Q0_m,
             max_rank=matern_max_rank,
             length_scale_mult=matern_length_scale_mult,
+            spot_pitch=block_pitch[b_idx],
             nystrom_threshold=nystrom_threshold,
             nystrom_landmarks=nystrom_landmarks,
             min_complement_df=min_comp_df,
@@ -7033,22 +7039,32 @@ def run_spatial_lr_niche_cr2(
 
 def generate_spatial_lr_receipt(
     lr_result: dict[str, Any],
-    pair: int | str | tuple[str, str],
+    pair: int | str | tuple[str, str] | None = None,
     *,
+    feature: int | str | tuple[str, str] | None = None,
     rv_cr2: float | None = None,
     alpha: float = 0.05,
     backend: str = "auto",
 ) -> FeatureMathReceipt:
-    """Emit a verified Layer 2 ``FeatureMathReceipt`` for any L-R pair in ``run_spatial_lr_niche_cr2``."""
+    """Emit a verified Layer 2 ``FeatureMathReceipt`` for any L-R pair in ``run_spatial_lr_niche_cr2``.
+
+    Accepts either ``pair`` (positional or keyword) or ``feature`` (keyword alias) as an integer
+    index, ``"LIGAND->RECEPTOR"`` string, or ``(ligand, receptor)`` tuple.
+    """
+    if pair is not None and feature is not None:
+        raise ValueError("Pass either 'pair' or 'feature' to generate_spatial_lr_receipt, not both.")
+    pair_sel = pair if pair is not None else feature
+    if pair_sel is None:
+        raise ValueError("generate_spatial_lr_receipt requires a 'pair' (or 'feature') argument.")
     ev = lr_result.get("donor_evidence")
     if not isinstance(ev, DonorEvidence):
         raise ValueError(
             "lr_result does not contain a 'donor_evidence' tensor; run run_spatial_lr_niche_cr2 first."
         )
-    if isinstance(pair, tuple) and len(pair) == 2:
-        feat_key: int | str = f"{pair[0]}->{pair[1]}"
+    if isinstance(pair_sel, tuple) and len(pair_sel) == 2:
+        feat_key: int | str = f"{pair_sel[0]}->{pair_sel[1]}"
     else:
-        feat_key = pair
+        feat_key = pair_sel
     idx = ev.feature_index(feat_key)
     pair_n_obs = lr_result.get("donor_n_obs")
     if pair_n_obs is not None and np.asarray(pair_n_obs).ndim == 2:
@@ -7807,6 +7823,7 @@ def summarize_spatial_border_peaks(
     signed_distance: np.ndarray,
     *,
     decay_scale: float | dict[str, float] | None = None,
+    section_ids: Any | None = None,
     gradient_transform: str = "tanh",
     real_mask: np.ndarray | None = None,
     border_half_width: float = 25.0,
@@ -7819,7 +7836,9 @@ def summarize_spatial_border_peaks(
 
     Parameters `gradient_transform` ('tanh' or 'identity') and `decay_scale` must match the 1-D
     coordinate `res_multidf['t_lin']` used when fitting the spline; a mismatch raises ValueError
-    rather than silently misreconstructing spline peak locations. Requires gene-major CSR (`(G, N)`)
+    rather than silently misreconstructing spline peak locations. When `decay_scale` is a dict,
+    keys should match `res_multidf['donor_ids']` (or section IDs if `section_ids` is also passed
+    and all sections for a given donor share one decay scale). Requires gene-major CSR (`(G, N)`)
     or dense `(G, N)` counts (CSC matrices raise ValueError).
     """
     if gradient_transform not in ("tanh", "identity"):
@@ -7840,8 +7859,11 @@ def summarize_spatial_border_peaks(
     q_nl_bh = np.asarray(res_multidf.get("q_nonlinear_bh", np.full(G, np.nan)), dtype=np.float64)
 
     don_arr = np.asarray(donors, dtype=str).reshape(-1)
+    sec_arr = None if section_ids is None else np.asarray(section_ids, dtype=str).reshape(-1)
     sdist = np.asarray(signed_distance, dtype=np.float64).reshape(-1)
     N = int(sdist.size)
+    if sec_arr is not None and sec_arr.size != N:
+        raise ValueError(f"section_ids length ({sec_arr.size}) must match signed_distance length ({N}).")
     if real_mask is None:
         real_mask = np.ones(G, dtype=bool)
     else:
@@ -7867,7 +7889,41 @@ def summarize_spatial_border_peaks(
             continue
         if gradient_transform == "tanh":
             assert decay_scale is not None
-            L0_d = float(decay_scale[d_name]) if isinstance(decay_scale, dict) else float(decay_scale)
+            if isinstance(decay_scale, dict):
+                if d_name in decay_scale:
+                    L0_d = float(decay_scale[d_name])
+                elif sec_arr is not None:
+                    sec_keys = sorted(set(sec_arr[dm][fin].tolist()))
+                    missing_secs = [sk for sk in sec_keys if sk not in decay_scale]
+                    if missing_secs:
+                        raise KeyError(
+                            f"decay_scale dict is missing donor key {d_name!r} and section key(s) "
+                            f"{missing_secs[:5]!r}. Key decay_scale by res_multidf['donor_ids'] "
+                            f"(or pass section_ids matching all section keys)."
+                        )
+                    vals = [float(decay_scale[sk]) for sk in sec_keys]
+                    if any((not math.isfinite(v)) or v <= 0.0 for v in vals):
+                        raise ValueError(
+                            f"Donor {d_name!r} has non-finite or non-positive section decay_scale value(s): "
+                            f"{dict(zip(sec_keys, vals))}."
+                        )
+                    if max(vals) - min(vals) > 1e-9 * max(1.0, abs(vals[0])):
+                        raise ValueError(
+                            f"Donor {d_name!r} spans sections with distinct decay_scale values "
+                            f"({dict(zip(sec_keys, vals))}); pass a uniform scalar decay_scale to "
+                            f"run_spatial_multidf_spectral_cr2 before calling summarize_spatial_border_peaks."
+                        )
+                    L0_d = vals[0]
+                else:
+                    raise KeyError(
+                        f"decay_scale dict is missing donor key {d_name!r}. "
+                        f"Keys must match res_multidf['donor_ids'] (e.g. {donor_ids[:3]!r}), "
+                        f"or also pass section_ids=... when keying by section ID."
+                    )
+            else:
+                L0_d = float(decay_scale)
+            if not math.isfinite(L0_d) or L0_d <= 0.0:
+                raise ValueError(f"Donor {d_name!r}: decay_scale must be finite and > 0, got {L0_d!r}.")
             expected_t = np.tanh(sd_d[fin] / max(L0_d, 1e-12))
             t_grid_d = np.tanh(d_grid / max(L0_d, 1e-12))
         else:
@@ -7985,48 +8041,86 @@ def audit_spatial_negative_controls(
     min_donor_counts: int = 30,
     min_z: float = 4.0,
     min_donors_eligible: int = 2,
+    total_counts_per_cell: np.ndarray | None = None,
+    max_library_share: float = 0.005,
+    max_median_fold_excess: float = 20.0,
 ) -> dict[str, Any]:
-    """Audit negative-control probes for consistent same-direction compartment enrichment.
+    """Audit negative-control probes for compartment enrichment AND global library-share spikes.
 
-    Flags negative-control features whose count rate per unit background_covariate (e.g. cell area)
-    exceeds `fold_threshold` in the SAME direction with Poisson z-score >= `min_z` and at least
-    `min_donor_counts` counts per donor across a strict majority (`> 50%`) of eligible donors
-    (requiring at least `min_donors_eligible` eligible donors when `P >= 2`). Compartment enrichment
-    flags candidate off-target hybridization or optical/background artifacts for inspection (not
-    causal proof of cross-hybridization by itself). Requires gene-major CSR or dense `(G, N)` counts.
+    1. **Compartment enrichment (`flagged_features`):** Flags negative-control features whose
+       count rate per unit background_covariate (e.g. cell area) exceeds `fold_threshold` in the
+       SAME direction with Poisson z-score >= `min_z` and at least `min_donor_counts` counts per
+       donor across a strict majority (`> 50%`) of eligible donors (requiring at least
+       `min_donors_eligible` eligible donors when `P >= 2`).
+    2. **Global negative-probe spikes (`flagged_global_spikes`):** Flags negative-control probes
+       that explode uniformly across compartments in one or more donors, either exceeding
+       `max_library_share` of a donor's total transcripts (when biological genes are present in
+       `counts` or `total_counts_per_cell` is passed) or exceeding `max_median_fold_excess` times
+       the donor's median positive negative-control probe count (when >= 3 positive negative probes
+       are present).
+
+    Requires gene-major CSR or dense `(G, N)` counts.
     """
     genes = np.asarray(gene_names, dtype=str)
     G = len(genes)
     neg_idx = np.flatnonzero(np.asarray(neg_mask, dtype=bool))
     tgt = np.asarray(is_target, dtype=bool).reshape(-1)
+    N = int(tgt.size)
     don = np.asarray(donors, dtype=str).reshape(-1)
     bg = np.asarray(background_covariate, dtype=np.float64).reshape(-1)
     donor_levels = sorted(set(don.tolist()))
-    req_elig = min(int(min_donors_eligible), len(donor_levels))
+    P_don = len(donor_levels)
+    donor_masks = [don == d for d in donor_levels]
+    req_elig = min(int(min_donors_eligible), P_don)
     is_csr = hasattr(counts, "indptr") and hasattr(counts, "indices") and hasattr(counts, "data")
     if is_csr and (getattr(counts, "format", "csr") == "csc" or len(counts.indptr) != G + 1):
         raise ValueError(
-            f"audit_spatial_negative_controls requires gene-major CSR of shape ({G}, {tgt.size}), "
+            f"audit_spatial_negative_controls requires gene-major CSR of shape ({G}, {N}), "
             f"got format={getattr(counts, 'format', 'unknown')!r}, indptr len={len(counts.indptr)}."
         )
 
-    flagged = []
-    for gi in neg_idx:
+    donor_lib: np.ndarray | None = None
+    if total_counts_per_cell is not None:
+        lib_cell = np.asarray(total_counts_per_cell, dtype=np.float64).reshape(-1)
+        if lib_cell.size != N:
+            raise ValueError(
+                f"total_counts_per_cell length ({lib_cell.size}) must match N={N}."
+            )
+        donor_lib = np.array([float(np.sum(lib_cell[dm])) for dm in donor_masks], dtype=np.float64)
+    elif neg_idx.size < G:
         if is_csr:
-            row = np.zeros(tgt.size, dtype=np.float64)
+            lib_cell = np.bincount(
+                np.asarray(counts.indices, dtype=np.int64),
+                weights=np.asarray(counts.data, dtype=np.float64),
+                minlength=N,
+            )
+        else:
+            lib_cell = np.sum(np.asarray(counts, dtype=np.float64), axis=0)
+        donor_lib = np.array([float(np.sum(lib_cell[dm])) for dm in donor_masks], dtype=np.float64)
+
+    neg_donor_counts = np.zeros((neg_idx.size, P_don), dtype=np.float64)
+    neg_totals = np.zeros(neg_idx.size, dtype=np.float64)
+    flagged = []
+    for k, gi in enumerate(neg_idx):
+        if is_csr:
+            row = np.zeros(N, dtype=np.float64)
             s, e = int(counts.indptr[gi]), int(counts.indptr[gi + 1])
             if e > s:
-                row[counts.indices[s:e]] = counts.data[s:e]
+                np.add.at(row, counts.indices[s:e], counts.data[s:e])
         else:
             row = np.asarray(counts[gi], dtype=np.float64)
         tot = float(np.sum(row))
-        if tot < float(min_donor_counts):
+        neg_totals[k] = tot
+        if tot <= 0.0:
             continue
         ratios = {}
         n_high = 0
         n_low = 0
-        for d in donor_levels:
-            dm = don == d
+        for d_i, (d, dm) in enumerate(zip(donor_levels, donor_masks)):
+            c_all_d = float(np.sum(row[dm]))
+            neg_donor_counts[k, d_i] = c_all_d
+            if tot < float(min_donor_counts):
+                continue
             mt = dm & tgt
             mr = dm & (~tgt)
             at = float(np.sum(bg[mt])); ar = float(np.sum(bg[mr]))
@@ -8049,6 +8143,8 @@ def audit_spatial_negative_controls(
                     n_high += 1
                 elif fc <= 1.0 / fold_threshold:
                     n_low += 1
+        if tot < float(min_donor_counts):
+            continue
         n_elig = len(ratios)
         n_same_dir = max(n_high, n_low)
         if n_elig >= req_elig and n_same_dir >= max(req_elig, (n_elig // 2) + 1):
@@ -8061,12 +8157,87 @@ def audit_spatial_negative_controls(
                 "per_donor_bg_rate_ratio": ratios,
                 "median_bg_rate_ratio": round(float(np.median(list(ratios.values()))), 3),
             })
+
+    # Global negative-probe spike check (uniform library-share blowup or extreme probe excess)
+    donor_med_neg = np.full(P_don, np.nan, dtype=np.float64)
+    if neg_idx.size >= 3:
+        for d_i in range(P_don):
+            pos = neg_donor_counts[:, d_i]
+            pos = pos[pos > 0.0]
+            if pos.size >= 3:
+                donor_med_neg[d_i] = float(np.median(pos))
+
+    flagged_global_spikes = []
+    for k, gi in enumerate(neg_idx):
+        if neg_totals[k] < float(min_donor_counts):
+            continue
+        max_share = 0.0
+        max_excess = 0.0
+        top_donor = ""
+        top_score = -1.0
+        affected_donors: dict[str, dict[str, float]] = {}
+        reasons: set[str] = set()
+        for d_i, d in enumerate(donor_levels):
+            c_d = float(neg_donor_counts[k, d_i])
+            if c_d < float(min_donor_counts):
+                continue
+            share_d = (
+                c_d / float(donor_lib[d_i])
+                if (donor_lib is not None and donor_lib[d_i] > 0.0)
+                else 0.0
+            )
+            excess_d = (
+                c_d / float(donor_med_neg[d_i])
+                if (math.isfinite(donor_med_neg[d_i]) and donor_med_neg[d_i] > 0.0)
+                else 0.0
+            )
+            hit_share = donor_lib is not None and share_d >= float(max_library_share)
+            hit_excess = (
+                math.isfinite(donor_med_neg[d_i])
+                and donor_med_neg[d_i] > 0.0
+                and excess_d >= float(max_median_fold_excess)
+            )
+            if hit_share:
+                reasons.add("library_share")
+            if hit_excess:
+                reasons.add("median_probe_excess")
+            if hit_share or hit_excess:
+                affected_donors[d] = {
+                    "counts": int(round(c_d)),
+                    "library_share": round(share_d, 6),
+                    "fold_vs_median_neg": round(excess_d, 2),
+                }
+                score = max(
+                    share_d / max(float(max_library_share), 1e-12),
+                    excess_d / max(float(max_median_fold_excess), 1e-12),
+                )
+                if score > top_score:
+                    top_score = score
+                    top_donor = d
+            if share_d > max_share:
+                max_share = share_d
+            if excess_d > max_excess:
+                max_excess = excess_d
+        if affected_donors:
+            flagged_global_spikes.append({
+                "feature": str(genes[gi]),
+                "total_counts": int(round(neg_totals[k])),
+                "max_donor_library_share": round(max_share, 6),
+                "max_donor_median_excess": round(max_excess, 2),
+                "top_donor": top_donor,
+                "n_donors_affected": len(affected_donors),
+                "reasons": sorted(reasons),
+                "affected_donors": affected_donors,
+            })
+
     return {
         "n_neg_controls": int(neg_idx.size),
         "n_flagged_compartment_enriched": len(flagged),
         "n_flagged_cross_reactive": len(flagged),
         "fold_threshold": float(fold_threshold),
         "flagged_features": flagged,
+        "n_flagged_global_spikes": len(flagged_global_spikes),
+        "flagged_global_spikes": flagged_global_spikes,
     }
 
 

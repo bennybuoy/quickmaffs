@@ -135,6 +135,7 @@ from .receipts import (
     format_receipt_markdown,
     generate_bulk_feature_receipt,
     generate_feature_receipt,
+    generate_proteomics_feature_receipt,
     render_replay_python,
     render_replay_r,
     verify_receipt_replay,
@@ -181,6 +182,7 @@ _LAZY_PLUGIN_EXPORTS: dict[str, tuple[str, str]] = {
     "audit_spatial_negative_controls": (".plugins.spatial", "audit_spatial_negative_controls"),
     # Cross-Modal v3/v4 (batched donor cross-fitted DML-CR2 & module discordance)
     "aggregate_external_modules": (".plugins.multiomic", "aggregate_external_modules"),
+    "mechanistic_decomposition": (".plugins.multiomic", "mechanistic_decomposition"),
     "run_crossmodal_dml_cr2": (".plugins.multiomic", "run_crossmodal_dml_cr2"),
     "generate_module_receipt": (".plugins.multiomic", "generate_module_receipt"),
     # Causal Perturb-seq v4 & Closed-Loop CellGemma Concordance
@@ -201,7 +203,11 @@ _LAZY_PLUGIN_EXPORTS: dict[str, tuple[str, str]] = {
     "nnls_deconvolve": (".plugins.composition", "nnls_deconvolve"),
     "run_composition_controlled_de": (".plugins.composition", "run_composition_controlled_de"),
     "score_lineage_panels": (".plugins.composition", "score_lineage_panels"),
-    # Out-of-Core Streaming 100M-Cell Atlas Engine v5 (Spec 08.4)
+    # Out-of-Core Streaming 100M-Cell Atlas Engine v5 (Spec 08.4) & Zero-SciPy Sparse Containers
+    "SparseCSC": (".plugins.singlecell", "SparseCSC"),
+    "SparseCSR": (".plugins.singlecell", "SparseCSR"),
+    "aggregate_pseudobulk": (".plugins.singlecell", "aggregate_pseudobulk"),
+    "run_tmt_plex_proteomics": (".plugins.cross_cohort", "run_tmt_plex_proteomics"),
     "ChunkedCSRStream": (".streaming", "ChunkedCSRStream"),
     "write_csr_shards": (".streaming", "write_csr_shards"),
     "run_streaming_pseudobulk_cr2": (".streaming", "run_streaming_pseudobulk_cr2"),
@@ -360,6 +366,7 @@ __all__ = [
     "format_receipt_markdown",
     "generate_bulk_feature_receipt",
     "generate_feature_receipt",
+    "generate_proteomics_feature_receipt",
     "render_replay_python",
     "render_replay_r",
     "verify_receipt_replay",

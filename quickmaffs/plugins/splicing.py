@@ -7558,6 +7558,7 @@ def generate_splicing_feature_receipt(
     max_flips: int | None = None,
     seed: int | None = None,
     alpha: float = 0.05,
+    studentized: bool | str = "auto",
     backend: str = "auto",
 ):
     """Emit a verified Layer 2 ``FeatureMathReceipt`` for a junction from ``run_splicing_ql_*_de``.
@@ -7607,6 +7608,7 @@ def generate_splicing_feature_receipt(
         seed=eff_seed,
         alpha=alpha,
         n_tests=n_tests,
+        studentized=studentized,
         backend=backend,
     )
 

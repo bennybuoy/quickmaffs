@@ -184,7 +184,13 @@ def confined_normal_guard(
     """Detect TCGA-style normal-batch confounding (e.g., all normals in 1 flow-cell chemistry)."""
     b = np.asarray(batch, dtype=object)
     t = _validate_bool_mask(is_tumor, "is_tumor", len(b))
-    complete = ~np.ma.getmaskarray(batch) & np.array([not missing_id(v) for v in b], dtype=bool)
+    if isinstance(batch, np.ma.MaskedArray):
+        raw_mask = np.asarray(np.ma.getmaskarray(batch), dtype=bool).reshape(-1)
+    elif callable(getattr(batch, "isna", None)):
+        raw_mask = np.asarray(batch.isna(), dtype=bool).reshape(-1)
+    else:
+        raw_mask = np.zeros(len(b), dtype=bool)
+    complete = (~raw_mask) & np.array([not missing_id(v) for v in b], dtype=bool)
     b, t = b[complete], t[complete]
     uniq_b, b = factor_ids(b, "batch")
     tab = np.zeros((2, len(uniq_b)), dtype=np.int64)
@@ -243,6 +249,10 @@ def run_oncology_de(
     c_huber: float = 1.8,
     use_sample_weights: bool = True,
     backend: str = "auto",
+    *,
+    max_iter: int = 50,
+    tol: float = 1e-6,
+    n_threads: int = 0,
 ) -> dict[str, object]:
     """End-to-end Oncology Plugin DE analysis.
 
@@ -361,6 +371,9 @@ def run_oncology_de(
         clusters=clusters,
         c_huber=c_huber,
         use_sample_weights=use_sample_weights,
+        max_iter=max_iter,
+        tol=tol,
+        n_threads=n_threads,
         backend=backend,
     )
 
@@ -407,6 +420,9 @@ def run_oncology_de(
             clusters=clusters,
             c_huber=c_huber,
             use_sample_weights=use_sample_weights,
+            max_iter=max_iter,
+            tol=tol,
+            n_threads=n_threads,
             backend=backend,
         )
         sc_per_copy, gamma_star_per_copy = scale_propagate_from_fit(fit_per_copy, Y, X, contrast, gamma_use)

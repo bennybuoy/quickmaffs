@@ -7,14 +7,14 @@ Converts raw splice-junction count tables into dense, sample-aligned ``(k_inc, n
 ``float64`` matrices ready to pass directly into :func:`quickmaffs.plugins.splicing.run_splicing_de`.
 
 Supported workflows:
-  1. :func:`build_targeted_events_from_recount3_jx` — Targeted mutually exclusive exon
-     (``"mxe"``, e.g., *GRIA1–4* Flip/Flop) and cassette exon skipping (``"se"``, e.g.,
+  1. :func:`build_targeted_events_from_recount3_jx` - Targeted mutually exclusive exon
+     (``"mxe"``, e.g., *GRIA1-4* Flip/Flop) and cassette exon skipping (``"se"``, e.g.,
      *GABBR1* Ex15 / *GABBR1e*) event matrices from ``recount3_jx`` parquet files.
-  2. :func:`build_intron_clusters_from_recount3_jx` — Genome-wide LeafCutter-style
+  2. :func:`build_intron_clusters_from_recount3_jx` - Genome-wide LeafCutter-style
      competing donor/acceptor intron-cluster matrices from ``recount3_jx`` parquet files,
      returning an :class:`EventMetaTable` (or ``pd.DataFrame`` when ``as_dataframe=True``)
      with ``gene_id`` and ``cluster_id`` for ``stageR`` DTU.
-  3. :func:`build_events_from_star_sj` — Competing donor/acceptor intron-cluster matrices
+  3. :func:`build_events_from_star_sj` - Competing donor/acceptor intron-cluster matrices
      parsed directly from standard 9-column STAR ``SJ.out.tab`` files (plain or ``.gz``)
      using pure Python + NumPy (zero ``pandas``, zero ``pyarrow``).
 """
@@ -648,11 +648,10 @@ def build_intron_clusters_from_recount3_jx(
     event_meta : EventMetaTable (or ``pd.DataFrame`` if ``as_dataframe=True``)
         Event metadata with ``event_id``, ``cluster_id``, ``gene_id``, ``chromosome``,
         ``strand``, ``start``, ``end``, ``n_junctions_in_cluster``, ``total_reads``,
-        and ``n_samples_ge_min`` — ready for ``stageR`` gene-level DTU.
+        and ``n_samples_ge_min``, ready for ``stageR`` gene-level DTU.
     sample_ids_out : ndarray of length N
     """
     import pyarrow.parquet as pq
-    from scipy.sparse import coo_matrix
 
     feat_paths = _as_path_list(features_parquet)
     cnt_paths = _as_path_list(counts_parquet)
@@ -941,13 +940,27 @@ def build_intron_clusters_from_recount3_jx(
     del uids_chunks, cols_chunks, vals_chunks, cids_chunks
 
     # Per-cluster sample coverage check (cluster total >= min_total_reads in >= min_samples)
-    cluster_mat = coo_matrix((vals_f, (cids_f, cols_f)), shape=(C_total, N), dtype=np.float64).tocsr()
-    ge_int = (cluster_mat.data >= float(min_total_reads)).astype(np.int64)
-    csum = np.empty(len(ge_int) + 1, dtype=np.int64)
-    csum[0] = 0
-    np.cumsum(ge_int, out=csum[1:])
-    indptr = cluster_mat.indptr
-    n_samp_ge = csum[indptr[1:]] - csum[indptr[:-1]]
+    # Pure NumPy implementation (zero SciPy): aggregate split reads by (cluster_id, sample_col).
+    if cids_f.size > 0:
+        flat_k = cids_f.astype(np.int64) * int(N) + cols_f.astype(np.int64)
+        ord_k = np.argsort(flat_k, kind="mergesort")
+        fk_s = flat_k[ord_k]
+        vf_s = vals_f[ord_k]
+        chg = np.empty(fk_s.size, dtype=bool)
+        chg[0] = True
+        chg[1:] = fk_s[1:] != fk_s[:-1]
+        starts = np.flatnonzero(chg)
+        pair_tot = np.add.reduceat(vf_s, starts)
+        pair_cid = fk_s[starts] // int(N)
+        n_samp_ge = np.bincount(
+            pair_cid[pair_tot >= float(min_total_reads)], minlength=C_total
+        ).astype(np.int64)
+        cluster_tot_reads = np.bincount(
+            cids_f.astype(np.int64), weights=vals_f, minlength=C_total
+        ).astype(np.float64)
+    else:
+        n_samp_ge = np.zeros(C_total, dtype=np.int64)
+        cluster_tot_reads = np.zeros(C_total, dtype=np.float64)
 
     cid_to_uids: dict[int, list[int]] = {}
     valid_cids: list[int] = []
@@ -960,7 +973,6 @@ def build_intron_clusters_from_recount3_jx(
         return _empty_result(sample_ids_out)
 
     # Sort clusters deterministically by total reads descending (important when max_events is set)
-    cluster_tot_reads = np.asarray(cluster_mat.sum(axis=1)).ravel()
     valid_cids.sort(
         key=lambda c_i: (
             -float(cluster_tot_reads[c_i]),

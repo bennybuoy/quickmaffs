@@ -2476,6 +2476,7 @@ def _apply_moderated_hc2_eb(
     tau: float = 0.05,
     precursor_counts: np.ndarray | None = None,
     singleton_arm_backstop: bool = True,
+    tie_floor_mask: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Two-stage decoupled Working-df_BM Moderated-HC2-EB for unclustered proteomics (QuickMAFFS v1.4).
 
@@ -2701,10 +2702,11 @@ def _apply_moderated_hc2_eb(
             if not math.isfinite(rs_g):
                 continue
             y_n = Y_n[loc_i]
-            # Exact zero-variance protein (constant per stratum or Y lies in col(X_o) to float64 precision):
-            # global Huber minimum is exact OLS with zero residual, strictly GL(F)-invariant.
+            # Exact zero-variance protein OR >=50% exact-tie-floor row (MAD breakdown guard):
+            # use unclipped OLS HC2/HC3 kernel so zero-inflated pre-logged matrices never collapse SE -> 0.
             r_ols_n = y_n - (Q @ (Q.T @ y_n))
-            if rs_g <= 0.0 or float(np.dot(r_ols_n, r_ols_n)) <= 1e-24:
+            is_tie_row = tie_floor_mask is not None and bool(tie_floor_mask[g])
+            if rs_g <= 0.0 or float(np.dot(r_ols_n, r_ols_n)) <= 1e-24 or is_tie_row:
                 a_u0 = Q @ c_q_unit
                 a_s0 = float(np.max(np.abs(a_u0)))
                 if math.isfinite(a_s0) and a_s0 > 0.0:
@@ -2715,12 +2717,63 @@ def _apply_moderated_hc2_eb(
                     act0 = np.abs(a_n0) > 1e-10
                     if not np.any(act0 & (h0 >= 1.0 - 1e-10)):
                         M0 = np.eye(m, dtype=np.float64) - (Q @ Q.T)
+                        M02 = M0 * M0
                         d0v = np.where(act0, (a_n0 * a_n0) / omh0_p, 0.0)
                         tk0 = float(np.sum(d0v * omh0))
-                        tk02 = float(d0v @ ((M0 * M0) @ d0v))
-                        if tk0 > 1e-24 and tk02 > 1e-30 * tk0 * tk0:
+                        tk02 = float(d0v @ (M02 @ d0v))
+                        v_des0 = float(np.sum(np.where(act0, a_n0 * a_n0, 0.0)))
+                        if tk0 > 1e-24 and tk02 > 1e-30 * tk0 * tk0 and v_des0 > 1e-24:
                             df_bm_arr[pos] = float(np.clip((tk0 * tk0) / tk02, 1.0, float(m - rank)))
                             log_v_des[pos] = log_v_des_ols_u + log_c_scale2
+                            if is_tie_row and rs_g > 0.0:
+                                z2_0 = (r_ols_n * r_ols_n) * d0v
+                                s2_0 = float(np.sum(z2_0)) / v_des0
+                                log_s2_hc2[pos] = (
+                                    float(log_rscale2[loc_i]) + math.log(s2_0) if s2_0 > 1e-24 else np.nan
+                                )
+                                pos_m0 = a_n0 > 1e-10
+                                neg_m0 = a_n0 < -1e-10
+                                zero_m0 = ~act0
+                                if np.any(pos_m0) and np.any(neg_m0):
+                                    two_l0 = (
+                                        float(np.max(np.abs(a_n0[pos_m0] - a_n0[pos_m0][0]))) <= 1e-8
+                                        and float(np.max(np.abs(a_n0[neg_m0] - a_n0[neg_m0][0]))) <= 1e-8
+                                    )
+                                    z_orth0 = (not np.any(zero_m0)) or (
+                                        float(np.max(np.abs(M0[np.ix_(act0, zero_m0)]))) <= 1e-10
+                                    )
+                                    if (is_bin_full or two_l0) and z_orth0:
+                                        d0_0 = np.where(neg_m0, d0v, 0.0)
+                                        d1_0 = np.where(pos_m0, d0v, 0.0)
+                                        t0_0 = float(np.sum(d0_0 * omh0))
+                                        t1_0 = float(np.sum(d1_0 * omh0))
+                                        t0_2 = float(d0_0 @ (M02 @ d0_0))
+                                        t1_2 = float(d1_0 @ (M02 @ d1_0))
+                                        if t0_0 > 1e-24 and t1_0 > 1e-24 and t0_2 > 0.0 and t1_2 > 0.0:
+                                            df0_0 = (t0_0 * t0_0) / t0_2
+                                            df1_0 = (t1_0 * t1_0) / t1_2
+                                            if df0_0 >= 1.0 - 1e-6 and df1_0 >= 1.0 - 1e-6:
+                                                t01_0 = float(d0_0 @ (M02 @ d1_0))
+                                                w0_0 = t0_0 / (t0_0 + t1_0)
+                                                w1_0 = t1_0 / (t0_0 + t1_0)
+                                                use_arm[pos] = True
+                                                w0_arr[pos] = w0_0
+                                                w1_arr[pos] = w1_0
+                                                df0_arr[pos] = max(df0_0, 1.0)
+                                                df1_arr[pos] = max(df1_0, 1.0)
+                                                rho01_arr[pos] = float(np.clip(t01_0 / math.sqrt(t0_2 * t1_2), 0.0, 1.0))
+                                                s2_0_a = float(np.sum(z2_0[neg_m0])) / (w0_0 * v_des0)
+                                                s2_1_a = float(np.sum(z2_0[pos_m0])) / (w1_0 * v_des0)
+                                                log_s2_0_arr[pos] = (
+                                                    float(log_rscale2[loc_i]) + math.log(s2_0_a)
+                                                    if s2_0_a > 1e-24
+                                                    else -np.inf
+                                                )
+                                                log_s2_1_arr[pos] = (
+                                                    float(log_rscale2[loc_i]) + math.log(s2_1_a)
+                                                    if s2_1_a > 1e-24
+                                                    else -np.inf
+                                                )
                             ok_c[pos] = True
                 continue
             if (is_stratified_multi or has_const_col) and float(max_shift_row[loc_i]) > 1e3 * rs_g:
@@ -3599,6 +3652,44 @@ def run_tmt_plex_proteomics(
             stacklevel=2,
         )
 
+    # 50%-breakdown exact-tie-floor guard (e.g. unexpressed pre-logged RNA-seq rows with
+    # >=50% exact 0.0s or exact floor/ceiling ties): MAD collapses to ~0 (or fails at exact 50%
+    # even-N ties) so Huber clips non-floor observations and collapses SE.
+    # Automatically fall back to OLS (c_huber=inf) strictly on tie-floor rows.
+    tie_floor = np.zeros(G_in, dtype=bool)
+    if math.isfinite(c_num) and G_in > 0 and N_in >= 4:
+        fin_in = np.isfinite(Y_in)
+        n_fin_in = np.sum(fin_in, axis=1)
+        all_fin_in = bool(np.all(fin_in))
+        if all_fin_in:
+            med_in = np.median(Y_in, axis=1)
+            mad_in = np.median(np.abs(Y_in - med_in[:, None]), axis=1)
+            y_min_in = np.min(Y_in, axis=1)
+            y_max_in = np.max(Y_in, axis=1)
+            ptp_in = y_max_in - y_min_in
+            tol_in = 1e-12 * ptp_in
+            n_min_in = np.sum((Y_in - y_min_in[:, None]) <= tol_in[:, None], axis=1)
+            n_max_in = np.sum((y_max_in[:, None] - Y_in) <= tol_in[:, None], axis=1)
+            tie_floor = (ptp_in > 0.0) & (
+                (mad_in <= tol_in) | (2 * n_min_in >= N_in) | (2 * n_max_in >= N_in)
+            )
+        else:
+            for g_i in np.flatnonzero(n_fin_in >= 4):
+                yg = Y_in[g_i, fin_in[g_i]]
+                y_min_g = float(np.min(yg))
+                y_max_g = float(np.max(yg))
+                ptp_g = y_max_g - y_min_g
+                if ptp_g > 0.0:
+                    tol_g = 1e-12 * ptp_g
+                    med_g = float(np.median(yg))
+                    mad_g = float(np.median(np.abs(yg - med_g)))
+                    n_min_g = int(np.sum((yg - y_min_g) <= tol_g))
+                    n_max_g = int(np.sum((y_max_g - yg) <= tol_g))
+                    n_fg = int(yg.size)
+                    if (mad_g <= tol_g) or (2 * n_min_g >= n_fg) or (2 * n_max_g >= n_fg):
+                        tie_floor[g_i] = True
+    has_tie_floor = bool(np.any(tie_floor))
+
     if use_native:
         from ..native_backend import fit_tmt_cr2_native, has_core_symbol
 
@@ -3608,6 +3699,7 @@ def run_tmt_plex_proteomics(
             or eb_trend_b
             or eb_robust_b
             or (prec_counts_arr is not None)
+            or (has_tie_floor and float(eb_small_n_threshold) > 0.0)
         )
         can_native = (
             has_core_symbol("quickmaffs_fit_tmt_cr2_f64_v3")
@@ -3615,21 +3707,44 @@ def run_tmt_plex_proteomics(
             else has_core_symbol("quickmaffs_fit_tmt_cr2_f64")
         )
         if can_native:
-            if is_mod_hc2:
-                res = fit_tmt_cr2_native(
+            def _call_native_with_tie_guard(eb_thr: float, ve_arg: str, ret_ls2: bool) -> dict[str, Any]:
+                res_nat = fit_tmt_cr2_native(
                     log2_abundance=Y_fit,
                     X=X,
                     contrast=contrast,
-                    plex_ids=None,
+                    plex_ids=plex_ids,
                     c_huber=c_huber,
                     max_iter=max_iter,
                     tol=tol,
-                    eb_small_n_threshold=0.0,
+                    eb_small_n_threshold=eb_thr,
                     eb_mode=eb_mode,
                     n_threads=n_threads,
-                    variance_estimator="hc2",
-                    return_log_s2=False,
+                    variance_estimator=ve_arg,
+                    return_log_s2=ret_ls2,
                 )
+                if has_tie_floor:
+                    t_idx = np.flatnonzero(tie_floor)
+                    res_ols = fit_tmt_cr2_native(
+                        log2_abundance=Y_fit[t_idx],
+                        X=X,
+                        contrast=contrast,
+                        plex_ids=plex_ids,
+                        c_huber=float("inf"),
+                        max_iter=max_iter,
+                        tol=tol,
+                        eb_small_n_threshold=eb_thr,
+                        eb_mode=eb_mode,
+                        n_threads=n_threads,
+                        variance_estimator=ve_arg,
+                        return_log_s2=ret_ls2,
+                    )
+                    for k_r, v_r in res_ols.items():
+                        if isinstance(v_r, np.ndarray) and v_r.ndim >= 1 and v_r.shape[0] == t_idx.size and k_r in res_nat:
+                            res_nat[k_r][t_idx] = v_r
+                return res_nat
+
+            if is_mod_hc2:
+                res = _call_native_with_tie_guard(0.0, "hc2", False)
                 se_post, t_post, df_post, p_post = _apply_moderated_hc2_eb(
                     Y_fit,
                     X_chk,
@@ -3653,26 +3768,14 @@ def run_tmt_plex_proteomics(
                     tol=tol,
                     precursor_counts=prec_counts_arr,
                     singleton_arm_backstop=sing_backstop_b,
+                    tie_floor_mask=(tie_floor if has_tie_floor else None),
                 )
                 res["se_log2"] = se_post
                 res["t_stat"] = t_post
                 res["df_eff"] = df_post
                 res["p_raw"] = p_post
-            elif eb_trend_b or eb_robust_b or (prec_counts_arr is not None):
-                res = fit_tmt_cr2_native(
-                    log2_abundance=Y_fit,
-                    X=X,
-                    contrast=contrast,
-                    plex_ids=plex_ids,
-                    c_huber=c_huber,
-                    max_iter=max_iter,
-                    tol=tol,
-                    eb_small_n_threshold=0.0,
-                    eb_mode=eb_mode,
-                    n_threads=n_threads,
-                    variance_estimator=base_ve,
-                    return_log_s2=True,
-                )
+            elif eb_trend_b or eb_robust_b or (prec_counts_arr is not None) or (has_tie_floor and float(eb_small_n_threshold) > 0.0):
+                res = _call_native_with_tie_guard(0.0, base_ve, True)
                 log_s2_nat = res.pop("log_s2")
                 valid_m = np.isfinite(Y_fit)
                 n_v = np.sum(valid_m, axis=1)
@@ -3703,20 +3806,7 @@ def run_tmt_plex_proteomics(
                 res["df_eff"] = df_post
                 res["p_raw"] = p_post
             else:
-                res = fit_tmt_cr2_native(
-                    log2_abundance=Y_fit,
-                    X=X,
-                    contrast=contrast,
-                    plex_ids=plex_ids,
-                    c_huber=c_huber,
-                    max_iter=max_iter,
-                    tol=tol,
-                    eb_small_n_threshold=eb_small_n_threshold,
-                    eb_mode=eb_mode,
-                    n_threads=n_threads,
-                    variance_estimator=base_ve,
-                    return_log_s2=False,
-                )
+                res = _call_native_with_tie_guard(eb_small_n_threshold, base_ve, False)
             res["q_fdr"] = bh_adjust(res["p_raw"])
             res["normalization"] = norm_l
             res["mode_shifts"] = mode_shifts
@@ -3857,7 +3947,7 @@ def run_tmt_plex_proteomics(
     n_iter_arr = np.zeros(G, dtype=np.int64)
     sigma_arr = np.ones(G, dtype=np.float64)
 
-    fin_c_full = np.isfinite(c_num) & ((not adaptive) | ((n_obs - ranks) > 6))
+    fin_c_full = np.isfinite(c_num) & (~tie_floor) & ((not adaptive) | ((n_obs - ranks) > 6))
     ols_only = valid_prot & (~fin_c_full)
     converged[ols_only] = True
     n_iter_arr[ols_only] = 1
@@ -4225,6 +4315,7 @@ def run_tmt_plex_proteomics(
             tol=tol,
             precursor_counts=prec_counts_arr,
             singleton_arm_backstop=sing_backstop_b,
+            tie_floor_mask=(tie_floor if has_tie_floor else None),
         )
     elif eb_trend_b or eb_robust_b or (prec_counts_arr is not None):
         log_s2_full = np.full(G, np.nan, dtype=np.float64)

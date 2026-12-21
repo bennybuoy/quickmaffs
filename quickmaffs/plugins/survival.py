@@ -7403,6 +7403,16 @@ def run_survival_finegray_cr2(
         Z_in[ord_t] if Z_in is not None else None, h_s, H, decompose=decompose_cov_b
     )
 
+    if tau2_fix_f is None and H > 100 and int(fg_km["M"]) * H * H > 20_000_000:
+        warnings.warn(
+            f"run_survival_finegray_cr2 with H={H} clusters and M={int(fg_km['M'])} distinct event times "
+            f"builds dense (M, H)/(H, H) Laplace frailty REML matrices (~{int(fg_km['M']) * H * H:.1e} ops per step) "
+            f"and may be slow. Pass tau2_fixed=0.0 to bypass dense frailty REML while retaining CR2 cluster "
+            f"variance, or use cluster_col=None for unclustered patient-level sandwich SEs.",
+            UserWarning,
+            stacklevel=2,
+        )
+
     null_fit = _fit_null_finegray_laplace_frailty(
         t_s, st_s, Q_z, h_s, H, fg_km, tau2_fixed=tau2_fix_f, tau2_max=tau2_max_f
     )
@@ -8215,8 +8225,10 @@ def _fit_longitudinal_blup_trajectories(
     attenuation_level = np.zeros(G, dtype=np.float64)
     attenuation_slope = np.zeros(G, dtype=np.float64)
     reliability_identifiable = np.ones(G, dtype=bool)
+    level_identifiable = np.ones(G, dtype=bool)
     slope_identifiable = np.zeros(G, dtype=bool)
     valid_gene = np.ones(G, dtype=bool)
+    n_patients_observed = np.zeros(G, dtype=np.int64)
     lme_mode_per_gene: list[str] = [lme_mode for _ in range(G)]
     lme_converged = np.zeros(G, dtype=bool)
     lme_n_iter = np.zeros(G, dtype=np.int64)
@@ -8287,6 +8299,7 @@ def _fit_longitudinal_blup_trajectories(
             if not np.any(fin):
                 valid_gene[g] = False
                 reliability_identifiable[g] = False
+                level_identifiable[g] = False
                 slope_identifiable[g] = False
                 if frozen_params is not None:
                     frozen_params.append({"valid": False})
@@ -8301,10 +8314,13 @@ def _fit_longitudinal_blup_trajectories(
             stt_i = np.bincount(p_g, weights=dt_g * dt_g, minlength=N_L).astype(np.float64)
 
         assert n_i is not None and st_i is not None and stt_i is not None
+        obs_pat = n_i > 0.0
+        n_patients_observed[g] = int(np.sum(obs_pat))
         # Unconditionally require >= 2 observed patients (fixes N_L=0 and N_L=1 bypass)
-        if y_fin.size == 0 or int(np.sum(n_i > 0.0)) < 2:
+        if y_fin.size == 0 or int(n_patients_observed[g]) < 2:
             valid_gene[g] = False
             reliability_identifiable[g] = False
+            level_identifiable[g] = False
             slope_identifiable[g] = False
             if frozen_params is not None:
                 frozen_params.append({"valid": False})
@@ -8321,6 +8337,7 @@ def _fit_longitudinal_blup_trajectories(
             alpha_blup[g, :] = y_mean
             prior_mean[g, 0] = y_mean
             reliability_identifiable[g] = False
+            level_identifiable[g] = False
             slope_identifiable[g] = False
             if frozen_params is not None:
                 frozen_params.append(
@@ -8340,7 +8357,6 @@ def _fit_longitudinal_blup_trajectories(
                 elbo_traces.append([])
             continue
 
-        obs_pat = n_i > 0.0
         if not np.any(n_i >= 2.0):
             # Single-observation-per-patient regime: Sigma_00 and sigma^2 are not separately
             # identifiable from y_i = alpha_i + eps_i; preserve raw levels without arbitrary shrinkage.
@@ -8414,18 +8430,24 @@ def _fit_longitudinal_blup_trajectories(
         # clinical changes as outliers. Automatically fall back to Gaussian LME-EM per feature.
         use_student_t_g = is_student_t
         lme_mode_g = lme_mode
-        if is_student_t and df_within > 0.0:
-            inv_sy_std = 1.0 / s_y_std
-            y_std_chk = y_fin_c * inv_sy_std
-            sy_std_chk = sy_i * inv_sy_std
-            ym_std_pat = np.where(obs_pat, sy_std_chk / np.maximum(n_i, 1.0), 0.0)
-            ydev_std = y_std_chk - ym_std_pat[p_g]
-            within_var_std = float(np.dot(ydev_std[multi_mask], ydev_std[multi_mask])) / max(df_within, 1.0)
-            ss_y_std_pat = np.bincount(p_g, weights=ydev_std * ydev_std, minlength=N_L).astype(np.float64)
-            frac_zero_within_pat = float(np.mean(ss_y_std_pat[multi_pat] <= 1e-12))
-            if within_var_std > 1e-10 and frac_zero_within_pat >= 0.50:
+        if is_student_t:
+            # Binary/2-level biomarkers (e.g. {0, 1} smoking recorded only on status changes)
+            # break Student-t scale-mixture variance estimation even when frac_zero_within_pat == 0.
+            if int(np.unique(y_fin).size) <= 2:
                 use_student_t_g = False
                 lme_mode_g = "gaussian_zero_atom_fallback"
+            elif df_within > 0.0:
+                inv_sy_std = 1.0 / s_y_std
+                y_std_chk = y_fin_c * inv_sy_std
+                sy_std_chk = sy_i * inv_sy_std
+                ym_std_pat = np.where(obs_pat, sy_std_chk / np.maximum(n_i, 1.0), 0.0)
+                ydev_std = y_std_chk - ym_std_pat[p_g]
+                within_var_std = float(np.dot(ydev_std[multi_mask], ydev_std[multi_mask])) / max(df_within, 1.0)
+                ss_y_std_pat = np.bincount(p_g, weights=ydev_std * ydev_std, minlength=N_L).astype(np.float64)
+                frac_zero_within_pat = float(np.mean(ss_y_std_pat[multi_pat] <= 1e-12))
+                if within_var_std > 1e-10 and frac_zero_within_pat >= 0.50:
+                    use_student_t_g = False
+                    lme_mode_g = "gaussian_zero_atom_fallback"
         lme_mode_per_gene[g] = lme_mode_g
         max_iter_g = (500 if use_student_t_g else 300) if max_em_iter is None else int(max_em_iter)
 
@@ -9161,22 +9183,75 @@ def _fit_longitudinal_blup_trajectories(
         best_elbo, mu_u, Sigma_u, sigma2_t, b0_u, b1_u, V00_u, V01_u, V11_u, best_trace, best_conv, best_nit, best_diff = best
         su11_cand = float(Sigma_u[1, 1]) if allow_slope_g else 0.0
 
-        # Post-EM floor-collapsed slope variance guard (Item 1, scale- & shift-invariant in standardized units)
+        # Post-EM floor-collapsed slope-variance guard (scale- & shift-invariant)
         slope_id_g = bool(
             allow_slope_g
             and n_has_slope >= 2
             and su11_cand > 10.0 * sig_fl1_t
             and float(np.std(b1_u[obs_pat])) > 1e-6
         )
-        # If 2x2 EM random-slope variance collapsed to the floor, cleanly refit the random-intercept model
-        # WITH shared fixed population slope (preserving exact landmark levels & shift equivariance without
-        # schedule confounding, while disabling random-slope survival inference).
+        # If 2x2 EM random-slope variance collapsed to the floor, cleanly refit
+        # the random-intercept model WITH shared fixed population slope.
         if allow_slope_g and not slope_id_g:
             allow_slope_g = False
             fixed_slope_g = True
             sig2_floor_t = 1e-8
             best = _fit_intercept_only(use_fixed_slope=True)
             best_elbo, mu_u, Sigma_u, sigma2_t, b0_u, b1_u, V00_u, V01_u, V11_u, best_trace, best_conv, best_nit, best_diff = best
+
+        # Variance-floor collapse guard under Student-t VB-EM (prevents std(alpha_blup) -> 1e-6
+        # exploding Stage 2 log-HR to 1e5-1e7 on sparse/skewed biomarkers).
+        su00_chk = float(Sigma_u[0, 0])
+        su01_chk = float(Sigma_u[0, 1]) if allow_slope_g else 0.0
+        su11_chk = float(Sigma_u[1, 1]) if allow_slope_g else 0.0
+        s00_lm_chk = (
+            max(su00_chk - 2.0 * delta_t * su01_chk + (delta_t * delta_t) * su11_chk, 0.0)
+            if allow_slope_g
+            else su00_chk
+        )
+        v00_lm_chk = (
+            np.maximum(V00_u - 2.0 * delta_t * V01_u + (delta_t * delta_t) * V11_u, 0.0)
+            if allow_slope_g
+            else V00_u
+        )
+        atten_chk = (
+            float(np.clip(1.0 - (float(np.sum(v00_lm_chk[obs_pat])) / float(n_obs_pat)) / max(s00_lm_chk, 1e-30), 0.0, 1.0))
+            if s00_lm_chk > 1e-18
+            else 0.0
+        )
+        if use_student_t_g and (s00_lm_chk <= 1e-4 or atten_chk < 1e-3):
+            # Re-run Gaussian LME-EM cleanly in standardized units
+            use_student_t_g = False
+            lme_mode_g = "gaussian_variance_collapse_fallback"
+            lme_mode_per_gene[g] = lme_mode_g
+            y_loc = y_mean
+            s_y = s_y_std
+            inv_sy = 1.0 / s_y
+            y_t = y_fin_c * inv_sy
+            sy_t = sy_i * inv_sy
+            suy_t = np.bincount(p_g, weights=u_t * y_t, minlength=N_L).astype(np.float64)
+            max_iter_g = 300 if max_em_iter is None else int(max_em_iter)
+            if allow_slope_g:
+                S_uu_tot_fb = float(np.sum(suu_t))
+                S_uy_tot_fb = float(np.sum(suy_t))
+                mu_fb = np.array([0.0, (S_uy_tot_fb / S_uu_tot_fb) if S_uu_tot_fb > 1e-12 else 0.0], dtype=np.float64)
+                Sig_fb = np.array([[max(0.5, sig_fl0_t), 0.0], [0.0, max(0.5, sig_fl1_t)]], dtype=np.float64)
+                best = _run_em_candidate_gaussian(mu_fb, Sig_fb, max(0.25, sig2_floor_t), allow_slope=True)
+                best_elbo, mu_u, Sigma_u, sigma2_t, b0_u, b1_u, V00_u, V01_u, V11_u, best_trace, best_conv, best_nit, best_diff = best
+                slope_id_g = bool(
+                    n_has_slope >= 2
+                    and float(Sigma_u[1, 1]) > 10.0 * sig_fl1_t
+                    and float(np.std(b1_u[obs_pat])) > 1e-6
+                )
+                if not slope_id_g:
+                    allow_slope_g = False
+                    fixed_slope_g = True
+                    sig2_floor_t = 1e-8
+                    best = _fit_intercept_only(use_fixed_slope=True)
+                    best_elbo, mu_u, Sigma_u, sigma2_t, b0_u, b1_u, V00_u, V01_u, V11_u, best_trace, best_conv, best_nit, best_diff = best
+            else:
+                best = _fit_intercept_only(use_fixed_slope=fixed_slope_g)
+                best_elbo, mu_u, Sigma_u, sigma2_t, b0_u, b1_u, V00_u, V01_u, V11_u, best_trace, best_conv, best_nit, best_diff = best
 
         lme_converged[g] = bool(best_conv)
         lme_n_iter[g] = int(best_nit)
@@ -9212,7 +9287,35 @@ def _fit_longitudinal_blup_trajectories(
             mu0_lm, mu1_lm = float(mu_u[0]), 0.0
             s00_lm, s01_lm, s11_lm = su00, 0.0, 0.0
 
-        slope_identifiable[g] = slope_id_g
+        # Guard landmark-level collapse independently from slope (e.g. trajectories y_i(t) = b_i * t
+        # crossing at dt = 0 have genuine slope variation while landmark level collapses to ~1e-16 dust).
+        b0_o = b0_lm[obs_pat]
+        sd0_o = float(np.std(b0_o)) if b0_o.size >= 2 else 0.0
+        level_id_g = bool(s00_lm > 1e-8 and sd0_o > 1e-6)
+        if not level_id_g:
+            b0_lm = np.full(N_L, mu0_lm, dtype=np.float64)
+            s00_lm = 0.0
+            V00_lm = np.zeros(N_L, dtype=np.float64)
+            V01_lm = np.zeros(N_L, dtype=np.float64)
+            s01_lm = 0.0
+
+        # Post-BLUP rank-1 collinearity guard: only compare level vs slope when BOTH have
+        # non-degenerate variation; preserves genuine slope-only trajectories when level collapses.
+        if level_id_g and slope_id_g:
+            corr_S_final = (
+                abs(s01_lm) / math.sqrt(max(s00_lm * s11_lm, 1e-300))
+                if (s00_lm > 0.0 and s11_lm > 0.0)
+                else 1.0
+            )
+            b1_o = b1_lm[obs_pat]
+            sd1_o = float(np.std(b1_o)) if b1_o.size >= 2 else 0.0
+            corr_blup_final = (
+                abs(float(np.corrcoef(b0_o, b1_o)[0, 1]))
+                if (sd1_o > 1e-12 and b0_o.size >= 3)
+                else 1.0
+            )
+            if corr_S_final >= 0.9995 or corr_blup_final >= 0.9995:
+                slope_id_g = False
 
         # Transform from dimensionless standardized scale to original (y, t) units
         sy2 = s_y * s_y
@@ -9222,7 +9325,7 @@ def _fit_longitudinal_blup_trajectories(
         prior_cov[g, 0, 0] = sy2 * s00_lm
         resid_var[g] = sy2 * sigma2_t
 
-        if slope_id_g:
+        if allow_slope_g:
             gamma_blup[g] = (s_y * inv_st) * b1_lm
             post_var[g, :, 0, 1] = (sy2 * inv_st) * V01_lm
             post_var[g, :, 1, 0] = (sy2 * inv_st) * V01_lm
@@ -9252,21 +9355,30 @@ def _fit_longitudinal_blup_trajectories(
         mean_v00 = float(np.sum(V00_lm[obs_pat])) / float(n_obs_pat)
         mean_v11 = float(np.sum(V11_lm[obs_pat])) / float(n_obs_pat)
         attenuation_level[g] = (
-            float(np.clip(1.0 - mean_v00 / max(s00_lm, 1e-30), 0.0, 1.0)) if s00_lm > 1e-18 else 0.0
+            float(np.clip(1.0 - mean_v00 / max(s00_lm, 1e-30), 0.0, 1.0)) if (level_id_g and s00_lm > 1e-18) else 0.0
         )
         attenuation_slope[g] = (
             float(np.clip(1.0 - mean_v11 / max(s11_lm, 1e-30), 0.0, 1.0))
             if (slope_id_g and s11_lm > 1e-18)
             else 0.0
         )
+        if attenuation_level[g] < 1e-3:
+            level_id_g = False
+        if slope_id_g and attenuation_slope[g] < 1e-3:
+            slope_id_g = False
+        level_identifiable[g] = level_id_g
+        slope_identifiable[g] = slope_id_g
+        if not level_id_g and not slope_id_g:
+            valid_gene[g] = False
 
         if frozen_params is not None:
             frozen_params.append(
                 {
-                    "valid": True,
+                    "valid": bool(valid_gene[g]),
                     "reliability_identifiable": True,
                     "constant_feature": False,
-                    "slope_identifiable": slope_id_g,
+                    "level_identifiable": bool(level_identifiable[g]),
+                    "slope_identifiable": bool(slope_identifiable[g]),
                     "allow_slope": allow_slope_g,
                     "fixed_slope": fixed_slope_g,
                     "use_student_t": use_student_t_g,
@@ -9294,8 +9406,10 @@ def _fit_longitudinal_blup_trajectories(
         "attenuation_level": attenuation_level,
         "attenuation_slope": attenuation_slope,
         "reliability_identifiable": reliability_identifiable,
+        "level_identifiable": level_identifiable,
         "slope_identifiable": slope_identifiable,
         "valid_gene": valid_gene,
+        "n_patients_observed": n_patients_observed,
         "lme_mode": tuple(lme_mode_per_gene),
         "lme_converged": lme_converged,
         "lme_n_iter": lme_n_iter,
@@ -9649,7 +9763,7 @@ class LongitudinalTrajectoryEncoder:
 
                 alpha_out[g] = y_loc + s_y * b0_lm
                 se_alpha_out[g] = s_y * np.sqrt(V00_lm)
-                if slope_id:
+                if allow_slope:
                     gamma_out[g] = (s_y * inv_st) * b1
                     se_gamma_out[g] = (s_y * inv_st) * np.sqrt(V11_lm)
                 elif fixed_slope:
@@ -9957,11 +10071,13 @@ def _eval_longitudinal_joint_2df_cr2(
     if idx_ok.size > 0:
         p_2[idx_ok] = np.clip(np.asarray(f_sf(f_stat_2[idx_ok], 2.0, df2_2[idx_ok]), dtype=np.float64), 0.0, 1.0)
 
+    V_cr2_out = np.where(ok_2df[:, None, None], V_cr2_2df, np.nan)
+    V_post_out = np.where(ok_2df[:, None, None], V_post_2df, np.nan)
     return {
         "ok_2df": ok_2df,
         "beta_2df_std": beta_2df,
-        "V_cr2_2df_std": V_cr2_2df,
-        "V_post_2df_std": V_post_2df,
+        "V_cr2_2df_std": V_cr2_out,
+        "V_post_2df_std": V_post_out,
         "eta_raw": eta_raw,
         "eta_post": eta_post,
         "f_stat_2df": f_stat_2,
@@ -10046,7 +10162,7 @@ def _fit_longitudinal_conditional_cr2(
     n_h = np.bincount(cl_codes, minlength=H).astype(np.float64)
 
     beta_out = np.zeros(G, dtype=np.float64)
-    se_out = np.full(G, 1e6, dtype=np.float64)
+    se_out = np.full(G, np.nan, dtype=np.float64)
     t_stat_out = np.zeros(G, dtype=np.float64)
     df_out = np.ones(G, dtype=np.float64)
     p_out = np.ones(G, dtype=np.float64)
@@ -10268,8 +10384,8 @@ def _fit_longitudinal_conditional_cr2(
                     & (V_post_std > 1e-12 * np.maximum(V_model_std, 1e-300))
                 )
                 t_idx = np.flatnonzero(testable_out)
-                se_std = np.where(testable_out, np.sqrt(np.maximum(V_post_std, 1e-18)), 1e6)
-                se_out = np.where(testable_out, se_std / feat_scale, 1e6)
+                se_std = np.where(testable_out, np.sqrt(np.maximum(V_post_std, 1e-18)), np.nan)
+                se_out = np.where(testable_out, se_std / feat_scale, np.nan)
                 t_stat_out = np.where(testable_out, beta_w_std / np.maximum(se_std, 1e-12), 0.0)
                 df_out = np.where(testable_out, df_post, 1.0)
                 p_out = np.ones(G, dtype=np.float64)
@@ -10568,7 +10684,7 @@ def _fit_unclustered_finegray_hc3_batch(
     min_nonmed = max(3, min(10, int(0.02 * N)))
 
     log_hr = np.zeros(G, dtype=np.float64)
-    se_comp = np.full(G, 1e6, dtype=np.float64)
+    se_comp = np.full(G, np.nan, dtype=np.float64)
     t_stat = np.zeros(G, dtype=np.float64)
     df_eff = np.ones(G, dtype=np.float64)
     p_comp = np.ones(G, dtype=np.float64)
@@ -10690,7 +10806,7 @@ def _fit_longitudinal_conditional_unclustered_hc3(
     min_nonmed = max(3, min(10, int(0.02 * N)))
 
     beta_out = np.zeros(G, dtype=np.float64)
-    se_out = np.full(G, 1e6, dtype=np.float64)
+    se_out = np.full(G, np.nan, dtype=np.float64)
     t_stat_out = np.zeros(G, dtype=np.float64)
     df_out = np.ones(G, dtype=np.float64)
     p_out = np.ones(G, dtype=np.float64)
@@ -10701,11 +10817,12 @@ def _fit_longitudinal_conditional_unclustered_hc3(
         for g in range(G):
             if not bool(valid_target[g]):
                 continue
-            # Clean 1-df degradation for level | slope when slope is unidentifiable
-            if cond_label == "level_given_slope" and not bool(slope_identifiable[g]) and res_level_fallback is not None:
-                testable_out[g] = bool(np.asarray(res_level_fallback["testable"], dtype=bool)[g])
+            # Clean 1-df degradation when conditioning variable is unidentifiable
+            if cond_label in ("level_given_slope", "slope_given_level") and not bool(slope_identifiable[g]) and res_level_fallback is not None:
+                t_fb = bool(np.asarray(res_level_fallback["testable"], dtype=bool)[g])
+                testable_out[g] = t_fb
                 beta_out[g] = float(np.asarray(res_level_fallback["log_hr"], dtype=np.float64)[g])
-                se_out[g] = float(np.asarray(res_level_fallback["se_comp"], dtype=np.float64)[g])
+                se_out[g] = float(np.asarray(res_level_fallback["se_comp"], dtype=np.float64)[g]) if t_fb else np.nan
                 t_stat_out[g] = float(np.asarray(res_level_fallback["t_stat"], dtype=np.float64)[g])
                 df_out[g] = float(np.asarray(res_level_fallback["df_eff"], dtype=np.float64)[g])
                 p_out[g] = float(np.asarray(res_level_fallback["p_comp"], dtype=np.float64)[g])
@@ -10838,7 +10955,7 @@ def _eval_longitudinal_joint_2df_unclustered_hc3(
 
     ok_2df = np.zeros(G, dtype=bool)
     beta_2df = np.zeros((G, 2), dtype=np.float64)
-    V_hc3_2df = np.broadcast_to(1e12 * np.eye(2, dtype=np.float64), (G, 2, 2)).copy()
+    V_hc3_2df = np.full((G, 2, 2), np.nan, dtype=np.float64)
     f_stat_2 = np.zeros(G, dtype=np.float64)
     df2_2 = np.ones(G, dtype=np.float64)
     p_2 = np.ones(G, dtype=np.float64)
@@ -11220,9 +11337,15 @@ def run_longitudinal_survival_cr2(
 
     # Neutralized return if too few post-landmark patients or (when clustered) < 2 hospitals remain
     if N_L < 2 or G == 0 or (is_clustered and H_p < 2):
+        n_pat_obs_early = np.zeros(G, dtype=np.int64)
+        if G > 0 and N_L > 0 and p_idx_used.size > 0:
+            for g_e in range(G):
+                fin_e = np.isfinite(Y_obs_used[g_e])
+                if np.any(fin_e):
+                    n_pat_obs_early[g_e] = int(np.unique(p_idx_used[fin_e]).size)
         z_g = np.zeros(G, dtype=np.float64)
         o_g = np.ones(G, dtype=np.float64)
-        s_g = np.full(G, 1e6, dtype=np.float64)
+        s_g = np.full(G, np.nan, dtype=np.float64)
         n_g = np.full(G, np.nan, dtype=np.float64)
         f_g = np.zeros(G, dtype=bool)
         el_g = o_g.copy() if is_clustered else n_g.copy()
@@ -11290,8 +11413,8 @@ def run_longitudinal_survival_cr2(
             "q_joint": o_g.copy(),
             "joint_2df_active": f_g.copy(),
             "beta_joint_std": np.zeros((G, 2), dtype=np.float64),
-            "V_cr2_joint_std": np.broadcast_to(1e12 * np.eye(2, dtype=np.float64), (G, 2, 2)).copy(),
-            "V_post_joint_std": np.broadcast_to(1e12 * np.eye(2, dtype=np.float64), (G, 2, 2)).copy(),
+            "V_cr2_joint_std": np.full((G, 2, 2), np.nan, dtype=np.float64),
+            "V_post_joint_std": np.full((G, 2, 2), np.nan, dtype=np.float64),
             "testable_joint": f_g.copy(),
             "p_comp": o_g.copy(),
             "q_comp": o_g.copy(),
@@ -11306,7 +11429,9 @@ def run_longitudinal_survival_cr2(
             "attenuation_level": z_g.copy(),
             "attenuation_slope": z_g.copy(),
             "reliability_identifiable": f_g.copy(),
+            "level_identifiable": f_g.copy(),
             "slope_identifiable": f_g.copy(),
+            "n_patients_observed": n_pat_obs_early,
             "n_obs_per_patient": n_obs_per_pat,
             "landmark_patient_ids": landmark_pids,
             "n_patients_total": int(N_surv),
@@ -11340,9 +11465,27 @@ def run_longitudinal_survival_cr2(
     A_blup = blup["alpha_blup"]
     G_blup = blup["gamma_blup"]
     valid_gene = blup["valid_gene"]
+    n_pat_obs_g = blup["n_patients_observed"]
+    level_identifiable = blup["level_identifiable"]
     slope_identifiable = blup["slope_identifiable"]
+    sparse_obs_mask = valid_gene & (n_pat_obs_g < int(math.ceil(0.80 * float(N_L))))
+    if np.any(sparse_obs_mask):
+        sp_idx = np.flatnonzero(sparse_obs_mask)
+        sp_names = [fids[int(i)] for i in sp_idx[:5]]
+        min_frac = float(np.min(n_pat_obs_g[sp_idx])) / max(float(N_L), 1.0)
+        warnings.warn(
+            f"run_longitudinal_survival_cr2: {sp_idx.size} feature(s) ({sp_names}) have pre-landmark "
+            f"observations in <80% of landmarked patients (min observed={100.0 * min_frac:.1f}%, "
+            f"N_L={N_L}). Untested patients are shrunk to the population prior mean, which can cause "
+            f"informed-presence bias or sign flips on asynchronous EHR labs; fit sparse biomarkers "
+            f"separately on their observed patient subsets.",
+            UserWarning,
+            stacklevel=2,
+        )
+    valid_level = valid_gene & level_identifiable
     valid_slope = valid_gene & slope_identifiable
-    A_for_stage2 = np.where(valid_gene[:, None], A_blup, np.nan)
+    valid_both = valid_level & valid_slope
+    A_for_stage2 = np.where(valid_level[:, None], A_blup, np.nan)
     G_for_stage2 = np.where(valid_slope[:, None], G_blup, np.nan)
 
     n_prim_post = int(np.sum(st_post == 1))
@@ -11410,9 +11553,9 @@ def run_longitudinal_survival_cr2(
         q_el_slp = np.asarray(res_slope["q_el_spa"], dtype=np.float64)
         can_fit_cond = (n_prim_post >= min_events) and (n_multi_p >= 2)
 
-        # Genuine conditional fits: slope | level (masked to valid_slope) and level | slope
+        # Genuine conditional fits: slope | level and level | slope (2-col only where both are identifiable)
         cond_sgl = _fit_longitudinal_conditional_cr2(
-            G_blup, A_blup, valid_slope, time_post, st_post, hosp_post, Z_post,
+            G_blup, A_blup, valid_both, time_post, st_post, hosp_post, Z_post,
             endpoint=endpoint, fids=fids,
             ipcw_stratify=ipcw_stratify, max_ipcw_weight=max_ipcw_weight,
             c_huber=c_huber, gamma_scale=gamma_scale,
@@ -11423,10 +11566,56 @@ def run_longitudinal_survival_cr2(
             cox_backend=cox_backend, fg_backend=backend, n_threads=n_threads,
             can_fit_any=can_fit_cond, cond_label="slope_given_level",
         )
-        # For level | slope, fit 2-column conditional only where slope_identifiable;
-        # cleanly degrade valid & ~slope_identifiable features to 1-df level-only (Item 1).
+        degrade_sgl = valid_slope & (~valid_level)
+        if np.any(degrade_sgl):
+            log_hr_slp_arr = np.asarray(res_slope["log_hr"], dtype=np.float64)
+            se_slp_arr = np.where(testable_slp, np.asarray(res_slope["se_comp"], dtype=np.float64), np.nan)
+            t_slp_arr_c = np.asarray(res_slope["t_stat"], dtype=np.float64)
+            df_slp_arr_c = np.asarray(res_slope["df_eff"], dtype=np.float64)
+            cond_sgl["beta"][degrade_sgl] = log_hr_slp_arr[degrade_sgl]
+            cond_sgl["se"][degrade_sgl] = se_slp_arr[degrade_sgl]
+            cond_sgl["t_stat"][degrade_sgl] = t_slp_arr_c[degrade_sgl]
+            cond_sgl["df"][degrade_sgl] = df_slp_arr_c[degrade_sgl]
+            cond_sgl["p"][degrade_sgl] = p_slp[degrade_sgl]
+            cond_sgl["p_spa"][degrade_sgl] = p_spa_slp[degrade_sgl]
+            cond_sgl["p_el_spa"][degrade_sgl] = p_el_slp[degrade_sgl]
+            cond_sgl["testable"][degrade_sgl] = testable_slp[degrade_sgl]
+            t_sgl = cond_sgl["testable"]
+            cond_sgl["q"] = np.where(t_sgl, bh_adjust(np.where(t_sgl, cond_sgl["p"], np.nan)), np.where(valid_slope, 1.0, np.nan))
+            cond_sgl["q_el_spa"] = np.where(
+                t_sgl, bh_adjust(np.where(t_sgl, cond_sgl["p_el_spa"], np.nan)), np.where(valid_slope, 1.0, np.nan)
+            )
+            ev_slp = res_slope.get("donor_evidence")
+            ev_sgl = cond_sgl.get("donor_evidence")
+            if isinstance(ev_slp, DonorEvidence) and isinstance(ev_sgl, DonorEvidence):
+                orth_new = np.asarray(ev_sgl.orth_scores, dtype=np.float64).copy()
+                prec_new = np.asarray(ev_sgl.precision_d, dtype=np.float64).copy()
+                orth_slp = np.asarray(ev_slp.orth_scores, dtype=np.float64)
+                prec_slp = np.asarray(ev_slp.precision_d, dtype=np.float64)
+                orth_new[:, degrade_sgl] = orth_slp[:, degrade_sgl]
+                prec_new[:, degrade_sgl] = prec_slp[:, degrade_sgl]
+                w_tot = np.sum(prec_new, axis=0)
+                h_share = np.where(
+                    (w_tot[None, :] > 0.0) & (prec_new > 0.0),
+                    prec_new / np.where(w_tot[None, :] > 0.0, w_tot[None, :], 1.0),
+                    0.0,
+                )
+                beta_d_new = np.where(h_share > 1e-12, orth_new / np.where(h_share > 1e-12, h_share, 1.0), np.nan)
+                cond_sgl["donor_evidence"] = DonorEvidence(
+                    donor_ids=ev_sgl.donor_ids,
+                    orth_scores=orth_new,
+                    feature_ids=ev_sgl.feature_ids,
+                    n_obs=ev_sgl.n_obs,
+                    beta_d=beta_d_new,
+                    precision_d=prec_new,
+                    design_type=ev_sgl.design_type,
+                    modality=ev_sgl.modality,
+                    metadata=dict(ev_sgl.metadata),
+                )
+        # For level | slope, fit 2-column conditional only where both are identifiable;
+        # cleanly degrade valid_level & ~valid_slope features to 1-df level-only (Item 1).
         cond_lgs = _fit_longitudinal_conditional_cr2(
-            A_blup, G_blup, valid_slope, time_post, st_post, hosp_post, Z_post,
+            A_blup, G_blup, valid_both, time_post, st_post, hosp_post, Z_post,
             endpoint=endpoint, fids=fids,
             ipcw_stratify=ipcw_stratify, max_ipcw_weight=max_ipcw_weight,
             c_huber=c_huber, gamma_scale=gamma_scale,
@@ -11437,10 +11626,10 @@ def run_longitudinal_survival_cr2(
             cox_backend=cox_backend, fg_backend=backend, n_threads=n_threads,
             can_fit_any=can_fit_cond, cond_label="level_given_slope",
         )
-        degrade_lgs = valid_gene & (~slope_identifiable)
+        degrade_lgs = valid_level & (~valid_slope)
         if np.any(degrade_lgs):
             log_hr_lvl_arr = np.asarray(res_level["log_hr"], dtype=np.float64)
-            se_lvl_arr = np.asarray(res_level["se_comp"], dtype=np.float64)
+            se_lvl_arr = np.where(testable_lvl, np.asarray(res_level["se_comp"], dtype=np.float64), np.nan)
             t_lvl_arr_c = np.asarray(res_level["t_stat"], dtype=np.float64)
             df_lvl_arr_c = np.asarray(res_level["df_eff"], dtype=np.float64)
             cond_lgs["beta"][degrade_lgs] = log_hr_lvl_arr[degrade_lgs]
@@ -11452,9 +11641,9 @@ def run_longitudinal_survival_cr2(
             cond_lgs["p_el_spa"][degrade_lgs] = p_el_lvl[degrade_lgs]
             cond_lgs["testable"][degrade_lgs] = testable_lvl[degrade_lgs]
             t_lgs = cond_lgs["testable"]
-            cond_lgs["q"] = np.where(t_lgs, bh_adjust(np.where(t_lgs, cond_lgs["p"], np.nan)), np.where(valid_gene, 1.0, np.nan))
+            cond_lgs["q"] = np.where(t_lgs, bh_adjust(np.where(t_lgs, cond_lgs["p"], np.nan)), np.where(valid_level, 1.0, np.nan))
             cond_lgs["q_el_spa"] = np.where(
-                t_lgs, bh_adjust(np.where(t_lgs, cond_lgs["p_el_spa"], np.nan)), np.where(valid_gene, 1.0, np.nan)
+                t_lgs, bh_adjust(np.where(t_lgs, cond_lgs["p_el_spa"], np.nan)), np.where(valid_level, 1.0, np.nan)
             )
             ev_lvl = res_level.get("donor_evidence")
             ev_lgs = cond_lgs.get("donor_evidence")
@@ -11492,8 +11681,8 @@ def run_longitudinal_survival_cr2(
         eta_post_joint = np.ones(G, dtype=np.float64)
         p_joint = p_lvl.copy()
         beta_joint_std = np.zeros((G, 2), dtype=np.float64)
-        V_cr2_joint_std = np.broadcast_to(1e12 * np.eye(2, dtype=np.float64), (G, 2, 2)).copy()
-        V_post_joint_std = np.broadcast_to(1e12 * np.eye(2, dtype=np.float64), (G, 2, 2)).copy()
+        V_cr2_joint_std = np.full((G, 2, 2), np.nan, dtype=np.float64)
+        V_post_joint_std = np.full((G, 2, 2), np.nan, dtype=np.float64)
 
         if n_prim_post >= min_events and n_multi_p >= 2 and bool(res_level.get("null_cox_converged", res_level.get("null_fg_converged", False))):
             ord_p = np.lexsort((st_post == 0, time_post))
@@ -11515,7 +11704,7 @@ def run_longitudinal_survival_cr2(
             )
             if null_p["converged"]:
                 j2 = _eval_longitudinal_joint_2df_cr2(
-                    A_blup[:, ord_p], G_blup[:, ord_p], valid_slope,
+                    A_blup[:, ord_p], G_blup[:, ord_p], valid_both,
                     t_ps, st_ps, h_ps, H_p, Q_zp, fg_km_p, null_p,
                     c_huber=float(c_huber), eb_mode=eb_mode, eb_thresh=float(eb_small_n_threshold),
                 )
@@ -11581,7 +11770,7 @@ def run_longitudinal_survival_cr2(
         # Unified Newton-MLE + exact MacKinnon-White HC3 for BOTH Cox (st in {0,1}) and Fine-Gray (st in {0,1,2}),
         # guaranteeing exact 0.00e+00 Cox/Fine-Gray parity when competing events are absent.
         res_level = _fit_unclustered_finegray_hc3_batch(
-            A_ps, valid_gene, st_ps, Q_zu, fg_km_u,
+            A_ps, valid_level, st_ps, Q_zu, fg_km_u,
             fids=fids, c_huber=float(c_huber), min_events=min_events, use_native=use_fg_native,
         )
         res_slope = _fit_unclustered_finegray_hc3_batch(
@@ -11604,18 +11793,18 @@ def run_longitudinal_survival_cr2(
         q_el_slp = nan_g.copy()
 
         cond_sgl = _fit_longitudinal_conditional_unclustered_hc3(
-            G_ps, A_ps, valid_slope, slope_identifiable, st_ps, Q_zu, fg_km_u,
+            G_ps, A_ps, valid_slope, valid_both, st_ps, Q_zu, fg_km_u,
             c_huber=float(c_huber), min_events=min_events, use_native=use_fg_native,
-            cond_label="slope_given_level",
+            cond_label="slope_given_level", res_level_fallback=res_slope,
         )
         cond_lgs = _fit_longitudinal_conditional_unclustered_hc3(
-            A_ps, G_ps, valid_gene, slope_identifiable, st_ps, Q_zu, fg_km_u,
+            A_ps, G_ps, valid_level, valid_both, st_ps, Q_zu, fg_km_u,
             c_huber=float(c_huber), min_events=min_events, use_native=use_fg_native,
             cond_label="level_given_slope", res_level_fallback=res_level,
         )
 
         j2 = _eval_longitudinal_joint_2df_unclustered_hc3(
-            A_ps, G_ps, valid_slope, st_ps, Q_zu, fg_km_u,
+            A_ps, G_ps, valid_both, st_ps, Q_zu, fg_km_u,
             c_huber=float(c_huber), min_events=min_events, use_native=use_fg_native,
         )
         ok2 = j2["ok_2df"]
@@ -11665,7 +11854,7 @@ def run_longitudinal_survival_cr2(
         "lme_final_diff": blup["lme_final_diff"],
         "lme_final_elbo": blup["lme_final_elbo"],
         "log_hr_level": np.asarray(res_level["log_hr"], dtype=np.float64),
-        "se_level": np.asarray(res_level["se_comp"], dtype=np.float64),
+        "se_level": np.where(testable_lvl, np.asarray(res_level["se_comp"], dtype=np.float64), np.nan),
         "t_stat_level": np.asarray(res_level["t_stat"], dtype=np.float64),
         "df_level": np.asarray(res_level["df_eff"], dtype=np.float64),
         "p_level": p_lvl,
@@ -11675,7 +11864,7 @@ def run_longitudinal_survival_cr2(
         "q_el_spa_level": q_el_lvl,
         "testable_level": testable_lvl,
         "log_hr_slope": np.asarray(res_slope["log_hr"], dtype=np.float64),
-        "se_slope": np.asarray(res_slope["se_comp"], dtype=np.float64),
+        "se_slope": np.where(testable_slp, np.asarray(res_slope["se_comp"], dtype=np.float64), np.nan),
         "t_stat_slope": np.asarray(res_slope["t_stat"], dtype=np.float64),
         "df_slope": np.asarray(res_slope["df_eff"], dtype=np.float64),
         "p_slope": p_slp,
@@ -11731,7 +11920,9 @@ def run_longitudinal_survival_cr2(
         "attenuation_level": blup["attenuation_level"],
         "attenuation_slope": blup["attenuation_slope"],
         "reliability_identifiable": blup["reliability_identifiable"],
+        "level_identifiable": level_identifiable,
         "slope_identifiable": slope_identifiable,
+        "n_patients_observed": n_pat_obs_g,
         "n_obs_per_patient": n_obs_per_pat,
         "landmark_patient_ids": landmark_pids,
         "n_patients_total": int(N_surv),
