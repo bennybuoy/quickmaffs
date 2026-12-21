@@ -1,0 +1,14 @@
+include README.md
+include AGENTS.md
+include LICENSE
+include CITATION.cff
+include pyproject.toml
+include setup.py
+include native/Makefile
+include native/*.cpp
+include native/*.hpp
+recursive-include quickmaffs *.py
+recursive-include audits *.py
+recursive-include examples *.py
+recursive-include docs *.md
+global-exclude __pycache__ *.py[cod] *.so *.dylib *.dll *.tmp

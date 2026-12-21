@@ -1,0 +1,97 @@
+[build-system]
+requires = ["setuptools>=77", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "quickmaffs"
+version = "1.0.0"
+description = "QuickMAFFS (Multi-modal Audited Fast Finite-Sample Statistics): zero-SciPy Python and C++20 statistical inference engine for cluster-robust multi-modal genomics, continuous manifold single-cell DE, survival, proteomics, splicing, and out-of-core atlases"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+authors = [
+    { name = "Ben Kamholtz" },
+]
+keywords = [
+    "bioinformatics",
+    "rnaseq",
+    "differential-expression",
+    "negative-binomial",
+    "quasi-likelihood",
+    "huber",
+    "single-cell",
+    "splicing",
+    "proteomics",
+    "tobit",
+    "mash",
+    "compositional-data",
+    "manifold-de",
+    "hodge-gauge",
+    "oncology",
+]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Intended Audience :: Science/Research",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS :: MacOS X",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: C++",
+    "Topic :: Scientific/Engineering :: Bio-Informatics",
+]
+dependencies = [
+    "numpy>=1.24",
+]
+
+[project.optional-dependencies]
+streaming = [
+    "h5py>=3.8",
+]
+singlecell = [
+    "h5py>=3.8",
+    "anndata>=0.10",
+]
+junctions = [
+    "pyarrow>=14.0",
+    "pandas>=2.0",
+]
+bench = [
+    "scipy>=1.11",
+]
+scipy = [
+    "scipy>=1.11",
+]
+dev = [
+    "scipy>=1.11",
+    "pytest>=7.4",
+    "h5py>=3.8",
+    "pandas>=2.0",
+]
+all = [
+    "h5py>=3.8",
+    "pyarrow>=14.0",
+    "pandas>=2.0",
+    "anndata>=0.10",
+    "scipy>=1.11",
+    "pytest>=7.4",
+]
+
+[project.urls]
+Homepage = "https://github.com/bennybuoy/quickmaffs"
+Repository = "https://github.com/bennybuoy/quickmaffs"
+Issues = "https://github.com/bennybuoy/quickmaffs/issues"
+
+[project.scripts]
+quickmaffs = "quickmaffs.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["quickmaffs*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+python_files = ["test_*.py"]

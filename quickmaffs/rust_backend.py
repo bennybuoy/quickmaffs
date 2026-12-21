@@ -1,0 +1,20 @@
+"""Deprecated compatibility shim: all native kernels now live in `quickmaffs.native_backend` (C++17)."""
+from .native_backend import (
+    _bind_library,
+    _find_library_path,
+    _load_lib,
+    _resolve_library,
+    _validate_unit_ids,
+    active_backend_path,
+    factor_ids,
+    fit_huber_nb_glm_native as fit_huber_nb_glm_rust,
+    fit_tmt_cr2_native as fit_tmt_cr2_rust,
+    gamma_star_native as gamma_star_rust,
+    has_core_symbol,
+    hypergeom_sf_native as hypergeom_sf_rust,
+    native_available as rust_available,
+    nb_huber_moments_native as nb_huber_moments_rust,
+    norm_isf_native as norm_isf_rust,
+    norm_sf_native as norm_sf_rust,
+    scale_propagated_pvalues_native as scale_propagated_pvalues_rust,
+)

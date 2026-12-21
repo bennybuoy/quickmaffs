@@ -1,0 +1,39 @@
+cff-version: 1.2.0
+message: "If you use QuickMAFFS in your research, please cite it using these metadata."
+type: software
+title: "QuickMAFFS: Multi-modal Audited Fast Finite-Sample Statistics"
+version: "1.0.0"
+doi: "10.5281/zenodo.25255461"
+date-released: "2026-12-19"
+license: MIT
+repository-code: "https://github.com/bennybuoy/quickmaffs"
+authors:
+  - family-names: "Kamholtz"
+    given-names: "Ben"
+abstract: >-
+  QuickMAFFS (Multi-modal Audited Fast Finite-Sample Statistics; formerly
+  codenamed scalenb during internal engine development) is a zero-SciPy Python
+  and C++20 statistical inference engine for high-dimensional biomedical data
+  across bulk RNA-seq and tumour-normal oncology (Cancer Mode), streaming
+  continuous-manifold and out-of-core single-cell atlases, sub-cellular spatial
+  transcriptomics, alternative RNA splicing, CRISPR Perturb-seq, single-cell
+  multiome cis-regulatory linkage, mass-spec proteomics, and competing-risks or
+  longitudinal clinical survival cohorts. It supports biological replicate clustering (CR2)
+  via exact Bell-McCaffrey variance estimation, Safe Two-Stage Pairwise-Hodge compositional alignment and zero-SciPy asymmetric ASH shrinkage,
+  exact combinatorial and saddlepoint small-cluster inference, scale-robustness
+  bounds, composition deconvolution, and reproducible standalone Layer 2
+  cluster-score replay scripts in Python and Base R.
+keywords:
+  - bioinformatics
+  - differential-expression
+  - negative-binomial
+  - cluster-robust-inference
+  - oncology
+  - single-cell
+  - spatial-transcriptomics
+  - alternative-splicing
+  - proteomics
+  - survival-analysis
+  - competing-risks
+  - multiome
+  - perturb-seq

@@ -1,0 +1,26 @@
+# Python bytecode & packaging
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+dist/
+build/
+
+# Compiled shared libraries & objects (rebuild via `make -C native` or `pip install .`)
+native/*.so
+native/*.dylib
+native/*.dll
+native/*.tmp
+quickmaffs/_native/
+
+# Logs & temporary files
+*.log
+*.tmp
+.DS_Store
+verify.json
+
+# Agent sandbox stubs
+.agents/
+.aws/
+.codex/

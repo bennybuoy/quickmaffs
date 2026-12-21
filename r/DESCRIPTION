@@ -1,0 +1,30 @@
+Package: quickmaffs
+Title: R Helpers for QuickMAFFS Multi-Modal Audited Fast Finite-Sample Statistics
+Version: 1.0.0
+Authors@R: person(
+    given = "Ben",
+    family = "Kamholtz",
+    role = c("aut", "cre"),
+    email = "ben@whetstone.com.au"
+  )
+Description: Thin R interface to the QuickMAFFS Python and C++20 statistical
+    inference engine via reticulate. Provides 1-line R wrappers for bulk
+    RNA-seq (accepting matrices, data frames, DESeqDataSet,
+    SummarizedExperiment, and DGEList objects), Cancer Mode oncology,
+    competing-risks survival, longitudinal landmarking, clinical TMT/MNAR
+    proteomics, alternative splicing, and standalone vanilla Base-R
+    verification receipts.
+License: MIT + file LICENSE
+Encoding: UTF-8
+Imports:
+    methods,
+    reticulate,
+    stats,
+    utils
+Suggests:
+    SummarizedExperiment,
+    DESeq2,
+    edgeR,
+    SingleCellExperiment
+URL: https://github.com/bennybuoy/quickmaffs
+BugReports: https://github.com/bennybuoy/quickmaffs/issues

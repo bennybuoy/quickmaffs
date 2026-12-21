@@ -1,0 +1,220 @@
+name: QuickMAFFS CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  native-and-zero-scipy:
+    name: Linux (${{ matrix.compiler }}, Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - compiler: gcc
+            cxx: g++
+            python-version: "3.11"
+          - compiler: gcc
+            cxx: g++
+            python-version: "3.12"
+          - compiler: clang
+            cxx: clang++
+            python-version: "3.12"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install native C++20 compiler toolchain and Base R
+        run: |
+          sudo apt-get update
+          if [ "${{ matrix.compiler }}" = "clang" ]; then
+            sudo apt-get install -y --no-install-recommends clang libomp-dev make binutils r-base-core r-cran-survival
+          else
+            sudo apt-get install -y --no-install-recommends g++ make binutils r-base-core r-cran-survival
+          fi
+          ${{ matrix.cxx }} --version
+          Rscript --version
+
+      - name: Enforce strict -Wall -Wextra -Werror build for all 7 C++20 libraries
+        run: |
+          make -C native clean
+          make -C native -j"$(nproc)" CXX=${{ matrix.cxx }}
+          ls -lh native/libquickmaffs_*.so
+          test "$(ls -1 native/libquickmaffs_*.so | wc -l)" -eq 7
+          make -C native clean
+
+      - name: Install strict zero-SciPy runtime dependencies and build real wheel via pip
+        env:
+          CXX: ${{ matrix.cxx }}
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "numpy>=1.24" "pytest>=7.4" "h5py>=3.10" "pandas>=2.0"
+          python -m pip install --no-deps .
+          python -c "import importlib.util; assert importlib.util.find_spec('scipy') is None, 'scipy must not be installed in zero-SciPy stage'"
+
+      - name: Clean-room installed-wheel doctor, 18-gate verify, and 4/4 vignettes from /tmp
+        run: |
+          unset PYTHONPATH
+          cd /tmp
+          python - <<'PY'
+          import importlib.util
+          import os
+          from pathlib import Path
+          import quickmaffs
+
+          assert importlib.util.find_spec("scipy") is None
+          pkg_path = Path(quickmaffs.__file__).resolve()
+          ws_path = Path(os.environ["GITHUB_WORKSPACE"]).resolve()
+          assert ws_path not in pkg_path.parents, f"Imported from repo instead of wheel: {pkg_path}"
+          libs = quickmaffs.list_available_native_libraries()
+          expected = {
+              "quickmaffs_core",
+              "quickmaffs_sparse",
+              "quickmaffs_splicing",
+              "quickmaffs_linalg",
+              "quickmaffs_exact",
+              "quickmaffs_survival",
+              "quickmaffs_manifold",
+          }
+          assert expected.issubset(libs.keys()), f"Missing wheel libs: {sorted(expected - set(libs))}"
+          bundled_dir = (pkg_path.parent / "_native").resolve()
+          for name in sorted(expected):
+              assert libs[name].resolve().parent == bundled_dir, f"{name} loaded from {libs[name]}, expected {bundled_dir}"
+          print("CLEANROOM_WHEEL_LIBS_OK", pkg_path, len(expected))
+          PY
+          quickmaffs doctor
+          quickmaffs verify --out /tmp/verify_zero_scipy.json
+          quickmaffs verify --check-seal /tmp/verify_zero_scipy.json
+          for script in examples/01_bulk_and_streaming_h5ad.py \
+                        examples/02_survival_and_longitudinal.py \
+                        examples/03_spatial_perturb_multiome.py \
+                        examples/04_proteomics_and_splicing.py; do
+            echo "=== Running $script against installed wheel (strict zero-SciPy) ==="
+            python -c "import runpy, sys; sys.modules['scipy'] = None; runpy.run_path('${{ github.workspace }}/$script', run_name='__main__')"
+          done
+
+      - name: Rebuild in-tree native libs and run all v5 tests + 14/14 receipt harness (zero-SciPy, require R)
+        env:
+          QUICKMAFFS_REQUIRE_R: "1"
+        run: |
+          make -C native -j"$(nproc)" CXX=${{ matrix.cxx }}
+          python -c "import importlib.util; assert importlib.util.find_spec('scipy') is None"
+          python -m pytest -q tests/test_v5*.py tests/test_v4_adapters_and_packaging.py tests/test_verify_18gates.py tests/test_v11_manifold_and_hodge.py
+          python audits/verify_all_receipts.py --skip-build --require-r
+
+      - name: Verify identical quickmaffs verify content seal with SciPy installed and run SciPy reference tests
+        run: |
+          python -m pip install "scipy>=1.11"
+          python -m pytest -q tests/test_multicontrast.py
+          unset PYTHONPATH
+          cd /tmp
+          quickmaffs verify --out /tmp/verify_with_scipy.json
+          python - <<'PY'
+          import json
+          a = json.load(open("/tmp/verify_zero_scipy.json"))
+          b = json.load(open("/tmp/verify_with_scipy.json"))
+          assert a["status"] == "PASS" and b["status"] == "PASS"
+          assert a["content_seal_sha256"] == b["content_seal_sha256"], (a["content_seal_sha256"], b["content_seal_sha256"])
+          print("IDENTICAL_CONTENT_SEAL_OK", a["content_seal_sha256"])
+          PY
+
+  macos-apple-silicon:
+    name: macOS Apple Silicon (arm64, Python 3.12)
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Homebrew libomp and verify toolchain
+        run: |
+          brew install libomp
+          clang++ --version
+          uname -a
+
+      - name: Enforce strict -Wall -Wextra -Werror build for all 7 C++20 dylibs (with and without libomp)
+        run: |
+          make -C native clean
+          make -C native -j"$(sysctl -n hw.ncpu)" NO_OPENMP=1
+          ls -lh native/libquickmaffs_*.dylib
+          test "$(ls -1 native/libquickmaffs_*.dylib | wc -l)" -eq 7
+          make -C native clean
+          make -C native -j"$(sysctl -n hw.ncpu)"
+          ls -lh native/libquickmaffs_*.dylib
+          test "$(ls -1 native/libquickmaffs_*.dylib | wc -l)" -eq 7
+          otool -L native/libquickmaffs_core.dylib | grep -q "libomp"
+          make -C native clean
+
+      - name: Install strict zero-SciPy runtime dependencies and build real wheel via pip
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "numpy>=1.24" "pytest>=7.4" "h5py>=3.10" "pandas>=2.0"
+          python -m pip install --no-deps .
+          python -c "import importlib.util; assert importlib.util.find_spec('scipy') is None"
+
+      - name: Clean-room installed-wheel doctor, 18-gate verify, and 4/4 vignettes on Apple Silicon
+        run: |
+          unset PYTHONPATH
+          cd /tmp
+          python - <<'PY'
+          import importlib.util
+          import os
+          import platform
+          from pathlib import Path
+          import quickmaffs
+
+          assert platform.machine() == "arm64", platform.machine()
+          assert importlib.util.find_spec("scipy") is None
+          pkg_path = Path(quickmaffs.__file__).resolve()
+          ws_path = Path(os.environ["GITHUB_WORKSPACE"]).resolve()
+          assert ws_path not in pkg_path.parents, f"Imported from repo instead of wheel: {pkg_path}"
+          libs = quickmaffs.list_available_native_libraries()
+          expected = {
+              "quickmaffs_core",
+              "quickmaffs_sparse",
+              "quickmaffs_splicing",
+              "quickmaffs_linalg",
+              "quickmaffs_exact",
+              "quickmaffs_survival",
+              "quickmaffs_manifold",
+          }
+          assert expected.issubset(libs.keys()), f"Missing wheel libs: {sorted(expected - set(libs))}"
+          bundled_dir = (pkg_path.parent / "_native").resolve()
+          for name in sorted(expected):
+              p = libs[name].resolve()
+              assert p.parent == bundled_dir and p.suffix == ".dylib", p
+          print("MACOS_ARM64_WHEEL_LIBS_OK", pkg_path, len(expected))
+          PY
+          quickmaffs doctor
+          quickmaffs verify --out /tmp/verify_macos_zero_scipy.json
+          quickmaffs verify --check-seal /tmp/verify_macos_zero_scipy.json
+          for script in examples/01_bulk_and_streaming_h5ad.py \
+                        examples/02_survival_and_longitudinal.py \
+                        examples/03_spatial_perturb_multiome.py \
+                        examples/04_proteomics_and_splicing.py; do
+            echo "=== Running $script on Apple Silicon (strict zero-SciPy) ==="
+            python -c "import runpy, sys; sys.modules['scipy'] = None; runpy.run_path('${{ github.workspace }}/$script', run_name='__main__')"
+          done
+
+      - name: Rebuild in-tree dylibs and run full v5 pytest suite + zero-SciPy receipt harness
+        run: |
+          make -C native -j"$(sysctl -n hw.ncpu)"
+          python -m pytest -q tests/test_v5*.py tests/test_v4_adapters_and_packaging.py tests/test_verify_18gates.py tests/test_v11_manifold_and_hodge.py
+          python audits/verify_all_receipts.py --skip-build

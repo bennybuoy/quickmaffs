@@ -1,0 +1,207 @@
+name: Build Release Wheels
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  build-sdist:
+    name: Build Source Distribution (sdist)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build sdist
+        run: |
+          python -m pip install --upgrade pip build twine
+          python -m build --sdist --outdir dist .
+          twine check dist/*.tar.gz
+          ls -lh dist/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-sdist
+          path: dist/*.tar.gz
+
+  build-linux-manylinux:
+    name: Build Linux manylinux_2_28_x86_64 Wheel (py3-none)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build and auditwheel-repair manylinux_2_28_x86_64 wheel
+        run: |
+          mkdir -p wheelhouse
+          docker run --rm \
+            -v "$PWD:/io" \
+            -w /io \
+            quay.io/pypa/manylinux_2_28_x86_64 \
+            bash -lc '
+              set -euo pipefail
+              PY=/opt/python/cp312-cp312/bin/python
+              g++ --version
+              $PY -m pip install --upgrade pip build wheel auditwheel
+              $PY -m build --wheel --outdir /tmp/raw_wheels /io
+              auditwheel show /tmp/raw_wheels/*.whl
+              auditwheel repair --plat manylinux_2_28_x86_64 -w /io/wheelhouse /tmp/raw_wheels/*.whl
+              ls -lh /io/wheelhouse/
+            '
+
+      - name: Test repaired manylinux wheel across Python 3.10 and 3.13 (zero SciPy, 7 C++20 libs, clean /tmp)
+        run: |
+          docker run --rm \
+            -v "$PWD:/io" \
+            quay.io/pypa/manylinux_2_28_x86_64 \
+            bash -lc '
+              set -euo pipefail
+              for pybin in /opt/python/cp310-cp310/bin/python /opt/python/cp313-cp313/bin/python; do
+                echo "=== Testing manylinux wheel on $pybin ==="
+                VENV=/tmp/venv_$(basename "$(dirname "$(dirname "$pybin")")")
+                rm -rf "$VENV"
+                "$pybin" -m venv "$VENV"
+                "$VENV/bin/pip" install --quiet "numpy>=1.24" "h5py>=3.10" "pandas>=2.0"
+                "$VENV/bin/pip" install --quiet --no-deps /io/wheelhouse/quickmaffs-*.whl
+                (
+                  cd /tmp
+                  unset PYTHONPATH
+                  "$VENV/bin/python" -c "import importlib.util, quickmaffs; assert importlib.util.find_spec(\"scipy\") is None; libs = quickmaffs.list_available_native_libraries(); expected = {\"quickmaffs_core\", \"quickmaffs_sparse\", \"quickmaffs_splicing\", \"quickmaffs_linalg\", \"quickmaffs_exact\", \"quickmaffs_survival\", \"quickmaffs_manifold\"}; assert expected.issubset(libs), sorted(expected - set(libs)); print(\"WHEEL_7LIBS_OK\", len(expected))"
+                  "$VENV/bin/quickmaffs" doctor
+                  "$VENV/bin/quickmaffs" verify --out "/tmp/verify_linux.json"
+                  "$VENV/bin/quickmaffs" verify --check-seal "/tmp/verify_linux.json"
+                  for v in /io/examples/01_bulk_and_streaming_h5ad.py \
+                           /io/examples/02_survival_and_longitudinal.py \
+                           /io/examples/03_spatial_perturb_multiome.py \
+                           /io/examples/04_proteomics_and_splicing.py; do
+                    "$VENV/bin/python" -c "import runpy, sys; sys.modules[\"scipy\"]=None; runpy.run_path(\"$v\", run_name=\"__main__\")"
+                  done
+                )
+              done
+            '
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-linux-x86_64
+          path: wheelhouse/*.whl
+
+  build-macos-arm64:
+    name: Build macOS Apple Silicon arm64 Wheel (py3-none, bundled libomp)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Fetch macOS 11+ compatible LLVM libomp (conda-forge osx-arm64) and build + delocate macosx_12_0_arm64 wheel
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "12.0"
+          _PYTHON_HOST_PLATFORM: "macosx-12.0-arm64"
+          QUICKMAFFS_LIBOMP_PREFIX: "/tmp/libomp_12"
+        run: |
+          python -m pip install --upgrade pip build wheel delocate twine zstandard
+          python - <<'PY'
+          import hashlib, io, pathlib, shutil, tarfile, urllib.request, zipfile, zstandard
+
+          url = "https://conda.anaconda.org/conda-forge/osx-arm64/llvm-openmp-23.1.7-ha11b98b_0.conda"
+          expected_sha = "dab8d391ac3e5f1fcc4ed03fa6a15a44063a578a0fc8f6c8b914a506e987239b"
+          raw = urllib.request.urlopen(url, timeout=60).read()
+          got_sha = hashlib.sha256(raw).hexdigest()
+          assert got_sha == expected_sha, f"llvm-openmp SHA256 mismatch: {got_sha} != {expected_sha}"
+
+          dest = pathlib.Path("/tmp/libomp_12")
+          shutil.rmtree(dest, ignore_errors=True)
+          dest.mkdir(parents=True, exist_ok=True)
+          with zipfile.ZipFile(io.BytesIO(raw)) as zf:
+              pkg_name = [n for n in zf.namelist() if n.startswith("pkg-") and n.endswith(".tar.zst")][0]
+              pkg_bytes = zf.read(pkg_name)
+          tar_buf = io.BytesIO()
+          with zstandard.ZstdDecompressor().stream_reader(io.BytesIO(pkg_bytes)) as reader:
+              shutil.copyfileobj(reader, tar_buf)
+          tar_buf.seek(0)
+          with tarfile.open(fileobj=tar_buf) as tf:
+              for m in tf.getmembers():
+                  if m.name in ("include/omp.h", "lib/libomp.dylib"):
+                      out_p = dest / m.name
+                      out_p.parent.mkdir(parents=True, exist_ok=True)
+                      with tf.extractfile(m) as src, open(out_p, "wb") as dst:
+                          shutil.copyfileobj(src, dst)
+          assert (dest / "include" / "omp.h").is_file()
+          assert (dest / "lib" / "libomp.dylib").is_file()
+          (dest / "lib" / "libomp.dylib").chmod(0o755)
+          print("LIBOMP_12_READY", dest, (dest / "lib" / "libomp.dylib").stat().st_size)
+          PY
+          otool -l /tmp/libomp_12/lib/libomp.dylib | grep -A 3 LC_BUILD_VERSION
+          mkdir -p raw_wheels wheelhouse
+          python -m build --wheel --outdir raw_wheels .
+          delocate-listdeps --all raw_wheels/*.whl
+          delocate-wheel --require-archs arm64 -w wheelhouse -v raw_wheels/*.whl
+          DEPS="$(delocate-listdeps --all wheelhouse/*.whl)"
+          echo "$DEPS"
+          if printf '%s\n' "$DEPS" | grep -Eq "/tmp/libomp_12|/opt/homebrew"; then
+            echo "ERROR: external libomp reference still present in delocated wheel!"
+            exit 1
+          fi
+          ls -1 wheelhouse/quickmaffs-*-py3-none-macosx_12_0_arm64.whl
+          twine check wheelhouse/*.whl
+          ls -lh wheelhouse/
+
+      - name: Remove external libomp to prove 100% self-contained bundled OpenMP wheel
+        run: |
+          rm -rf /tmp/libomp_12
+          brew uninstall --ignore-dependencies libomp || true
+          test ! -d /tmp/libomp_12
+          test ! -f /opt/homebrew/opt/libomp/lib/libomp.dylib
+
+      - name: Test self-contained Apple Silicon wheel on Python 3.12 (zero SciPy, 7 C++20 dylibs, zero Homebrew libomp)
+        run: |
+          python -m venv /tmp/venv_mac_test
+          /tmp/venv_mac_test/bin/pip install --quiet "numpy>=1.24" "h5py>=3.10" "pandas>=2.0"
+          /tmp/venv_mac_test/bin/pip install --quiet --no-deps wheelhouse/quickmaffs-*.whl
+          (
+            cd /tmp
+            unset PYTHONPATH
+            /tmp/venv_mac_test/bin/python -c "import importlib.util, quickmaffs; assert importlib.util.find_spec('scipy') is None; libs = quickmaffs.list_available_native_libraries(); expected = {'quickmaffs_core', 'quickmaffs_sparse', 'quickmaffs_splicing', 'quickmaffs_linalg', 'quickmaffs_exact', 'quickmaffs_survival', 'quickmaffs_manifold'}; assert expected.issubset(libs), sorted(expected - set(libs)); print('MAC_WHEEL_7LIBS_OK', len(expected))"
+            /tmp/venv_mac_test/bin/quickmaffs doctor
+            /tmp/venv_mac_test/bin/quickmaffs verify --out /tmp/verify_mac_wheel.json
+            /tmp/venv_mac_test/bin/quickmaffs verify --check-seal /tmp/verify_mac_wheel.json
+            for v in "$GITHUB_WORKSPACE"/examples/01_bulk_and_streaming_h5ad.py \
+                     "$GITHUB_WORKSPACE"/examples/02_survival_and_longitudinal.py \
+                     "$GITHUB_WORKSPACE"/examples/03_spatial_perturb_multiome.py \
+                     "$GITHUB_WORKSPACE"/examples/04_proteomics_and_splicing.py; do
+              /tmp/venv_mac_test/bin/python -c "import runpy, sys; sys.modules['scipy']=None; runpy.run_path('$v', run_name='__main__')"
+            done
+          )
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-macos-arm64
+          path: wheelhouse/*.whl
+
+  assemble-dist:
+    name: Assemble Verified Release Distribution + SHA256SUMS
+    needs: [build-sdist, build-linux-manylinux, build-macos-arm64]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release_dist
+          merge-multiple: true
+      - name: Generate SHA256SUMS and validate with twine
+        run: |
+          python -m pip install --quiet twine
+          cd release_dist
+          twine check *.tar.gz *.whl
+          sha256sum *.tar.gz *.whl > DIST_SHA256SUMS.txt
+          cat DIST_SHA256SUMS.txt
+          ls -lh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: quickmaffs-release-dist
+          path: release_dist/
