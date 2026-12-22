@@ -1265,15 +1265,22 @@ def test_astra_turn3_local_storm_quasi_sep_and_plugin_csr_index_guard() -> None:
 
     # 3. Plugin CSR int64(2**32) index wrapping rejected with ValueError before int32 narrowing
     N_bad, G_bad = 8, 10
-    bad_csr = _SimpleCSR(
-        data=np.ones(N_bad, dtype=np.float64),
-        indices=np.array([1 << 32] + [0] * (N_bad - 1), dtype=np.int64),
-        indptr=np.arange(N_bad + 1, dtype=np.int64),
-        shape=(N_bad, G_bad),
-    )
+    bad_data = np.ones(N_bad, dtype=np.float64)
+    bad_indices = np.array([1 << 32] + [0] * (N_bad - 1), dtype=np.int64)
+    bad_indptr = np.arange(N_bad + 1, dtype=np.int64)
+    with pytest.raises(ValueError):
+        _SimpleCSR(data=bad_data, indices=bad_indices, indptr=bad_indptr, shape=(N_bad, G_bad))
+
+    class _RawBadCSR:
+        format = "csr"
+        data = bad_data
+        indices = bad_indices
+        indptr = bad_indptr
+        shape = (N_bad, G_bad)
+
     with pytest.raises(ValueError):
         run_manifold_de(
-            bad_csr, X, np.array([0.0, 1.0]), [f"D{i}" for i in range(N_bad)], basis=None
+            _RawBadCSR(), X, np.array([0.0, 1.0]), [f"D{i}" for i in range(N_bad)], basis=None
         )
 
 

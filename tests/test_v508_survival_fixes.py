@@ -499,19 +499,27 @@ def test_c06_collinear_singular_and_affine_invariance():
     res = run_longitudinal_survival_cr2(
         obs_p, obs_t, obs_Y, pids, t_surv, st, hosp, landmark_time=t_L, endpoint="cox"
     )
-    # Bio 0 (collinear, slope identifiable): untestable conditional, p=1.0, q=1.0, zero NaNs
-    assert bool(res["slope_identifiable"][0])
+    # Bio 0 (exact rank-1 collinear alpha_i == gamma_i): post-BLUP collinearity guard drops
+    # redundant random slope (slope_identifiable=False -> NaN slope_given_level) while preserving
+    # identifiable landmark level inference.
+    assert bool(res["level_identifiable"][0])
+    assert not bool(res["slope_identifiable"][0])
+    assert bool(res["testable_level"][0])
+    assert not bool(res["testable_slope"][0])
     assert not bool(res["testable_slope_given_level"][0])
-    assert not bool(res["testable_level_given_slope"][0])
-    assert res["beta_slope_given_level"][0] == 0.0
-    assert res["p_slope_given_level"][0] == 1.0
-    assert res["q_slope_given_level"][0] == 1.0
-    assert res["p_el_spa_slope_given_level"][0] == 1.0
-    assert res["q_el_spa_slope_given_level"][0] == 1.0
-    assert res["p_level_given_slope"][0] == 1.0
-    assert res["p_el_spa_level_given_slope"][0] == 1.0
-    # Bio 1 (globally constant, slope unidentifiable): unidentifiable slope fields are NaN
+    assert bool(res["testable_level_given_slope"][0])
+    assert np.isnan(res["beta_slope_given_level"][0])
+    assert np.isnan(res["se_slope_given_level"][0])
+    assert np.isnan(res["p_slope_given_level"][0])
+    assert np.isnan(res["q_slope_given_level"][0])
+    assert np.isnan(res["p_el_spa_slope_given_level"][0])
+    assert np.isnan(res["q_el_spa_slope_given_level"][0])
+    assert 0.0 <= float(res["p_level_given_slope"][0]) <= 1.0
+    assert 0.0 <= float(res["p_el_spa_level_given_slope"][0]) <= 1.0
+    # Bio 1 (globally constant): both level and slope unidentifiable -> NaN fields
+    assert not bool(res["level_identifiable"][1])
     assert not bool(res["slope_identifiable"][1])
+    assert not bool(res["testable_level"][1])
     assert not bool(res["testable_slope"][1])
     assert not bool(res["testable_slope_given_level"][1])
     assert not bool(res["testable_level_given_slope"][1])
@@ -519,8 +527,8 @@ def test_c06_collinear_singular_and_affine_invariance():
     assert np.isnan(res["se_slope_given_level"][1])
     assert np.isnan(res["p_slope_given_level"][1])
     assert np.isnan(res["q_slope_given_level"][1])
-    assert res["p_level_given_slope"][1] == 1.0
-    assert res["p_el_spa_level_given_slope"][1] == 1.0
+    assert np.isnan(res["p_level_given_slope"][1])
+    assert np.isnan(res["p_el_spa_level_given_slope"][1])
     # Bio 2 (valid non-collinear): testable and unaffected by untestable Bio 0/1 in BH m=1
     assert bool(res["testable_slope_given_level"][2])
     assert abs(float(res["q_slope_given_level"][2]) - float(res["p_slope_given_level"][2])) < 1e-14
