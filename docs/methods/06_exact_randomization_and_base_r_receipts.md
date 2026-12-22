@@ -4,7 +4,7 @@
 > For quickstart usage, see [Section 6 of the README](../../README.md#6-base-r-math-receipts).
 > Navigation: [Prev: Section 5](05_clinical_proteomics.md) | [Method Notes Index](README.md)
 
-This note explains the unified `DonorEvidence` tensor, why linear Gray-code sign-flip enumeration is mathematically identical to studentised $t$-statistic randomisation, why naive Rademacher `SPA` and Owen Empirical Likelihood both failed on unbalanced clinical hospital clusters (leading to `EL-SPA-CR2`), and how two-layer Base-R verification eliminates black-box trust.
+This note explains how QuickMAFFS builds exact small-cluster p-values from a unified per-donor score matrix (`DonorEvidence`), why flipping signs on linear cluster sums gives the exact same ordering as studentised $t$-statistics (because $\sum s_d^2$ stays constant under sign flips), why both standard sign-flips and classical Owen Empirical Likelihood fail on unbalanced hospital clusters (leading to `EL-SPA-CR2`), and how two explicit audit layers replace black-box trust.
 
 ---
 
@@ -13,8 +13,8 @@ This note explains the unified `DonorEvidence` tensor, why linear Gray-code sign
 When an analysis has only $P = 5$ to $20$ independent clusters (patients, hospitals, CRISPR guides, TMT plexes), three subtle problems appear:
 
 1. **Small-cluster $t$-approximation error:** Heavy-tailed or skewed cluster scores break Student-$t$ tail assumptions, yet naive Monte Carlo permutations are slow across 20,000 features and non-deterministic if poorly seeded.
-2. **Heterogeneous cluster leverage:** Real multi-centre clinical cohorts have wildly imbalanced cluster sizes (e.g. 4 hospitals carrying 87% of deaths and 9 hospitals carrying 0 deaths). Standard sign-flip randomisation loses nearly all power under $`H_1`$, while classical Owen Empirical Likelihood hits the convex-hull boundary under $`H_0`$.
-3. **Auditability:** No biostatistician should be asked to trust a compiled C++20/SIMD engine on faith. QuickMAFFS therefore separates verification cleanly into **Layer 1** (independent zero-SciPy textbook Python reference scripts auditing the underlying GLM, Fine-Gray, quadrature, and streaming derivations directly on raw matrices, complemented by external R `survival::finegray` and Base-R CR2 parity benchmarks) and **Layer 2** (per-discovery receipts exporting each feature's orthogonalised cluster scores plus a standalone script that executes in vanilla `Rscript --vanilla` with zero installed packages).
+2. **Heterogeneous cluster leverage:** Real multi-centre clinical cohorts have wildly imbalanced cluster sizes (e.g. 4 hospitals carrying 87% of deaths and 9 hospitals carrying 0 deaths). Standard sign-flip randomisation loses nearly all power under $`H_1`$ because those 4 large hospitals absorb the true effect into the flip variance and dominate the finite sign-flip grid, whereas classical Owen Empirical Likelihood explodes under $`H_0`$ whenever those same 4 hospitals happen to share a sign and pinch zero against the edge of the convex hull.
+3. **Auditability:** No biostatistician should be asked to trust a compiled C++20/SIMD engine on faith. QuickMAFFS therefore replaces black-box trust with two explicit audit layers: **Layer 1** (independent zero-SciPy textbook Python reference scripts auditing the underlying GLM, Fine-Gray, quadrature, and streaming derivations directly on raw matrices, complemented by external R `survival::finegray`, `survival::coxph`, and Base-R CR2 parity benchmarks) and **Layer 2** (per-discovery receipts exporting each feature's orthogonalised cluster scores plus a standalone script that executes in vanilla `Rscript --vanilla` with zero installed packages).
 
 ---
 

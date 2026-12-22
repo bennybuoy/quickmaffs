@@ -86,6 +86,8 @@ QUICKMAFFS_NATIVE_OPT=1 pip install .
 | [**5. Clinical Proteomics**](#5-clinical-proteomics) | Multi-plex TMT or DIA protein intensities with missing-not-at-random (MNAR) dropout | `limma` + `duplicateCorrelation`, `DEqMS` | `run_proteomics_dataframe` (R: `quickmaffs_proteomics`) |
 | [**6. Base-R Math Receipts**](#6-base-r-math-receipts) | Independent per-feature verification scripts that execute in vanilla `Rscript` | Ad-hoc manual spot checks | `generate_bulk_feature_receipt`, `generate_streaming_feature_receipt`, `generate_feature_receipt` (R: `quickmaffs_receipt`) |
 
+> **For Biostatisticians & Methodologists:** Want the full mathematical craft log for each section above (why standard estimators break, what we tried first that failed, and the exact equations that worked)? Read the six dedicated essays in [`docs/methods/README.md`](https://github.com/bennybuoy/quickmaffs/blob/main/docs/methods/README.md).
+
 ---
 
 ## 10-Line Quickstart
@@ -119,7 +121,7 @@ Domain wrappers accept standard `pandas.DataFrame` / NumPy / `dict` inputs (tabu
 
 ### 1. Bulk RNA-seq & Cancer Mode
 
-Outlier-resistant (Huberised) Negative Binomial GLM with small-sample bias-corrected cluster-robust standard errors (`CR2`), single-pass multi-contrast fitting, and fast C++20 variance scaling for many-covariate designs. Propagates unmeasured global total-RNA load uncertainty (`gamma_scale`, prior SD in `log2` fold-change units), with optional compositional-shift-resistant normalisation and empirical-Bayes LFC shrinkage (`norm_method="hodge"`, `shrinkage="ash"`).
+Outlier-resistant (Huberised) Negative Binomial GLM with small-sample bias-corrected cluster-robust standard errors (`CR2`), single-pass multi-contrast fitting, and fast C++20 variance scaling for many-covariate designs. Defaults automatically to `gamma_scale = 0.25` (prior SD in `log2` units, bounding plausible `+/- 19%` unmeasured global total-RNA load shifts; always returns both relative `p_comp` and scale-bounded `p_scale` plus per-gene `gamma_star`; set `gamma_scale = 0` when spike-ins are present or for relative-only tests), with optional compositional-shift-resistant normalisation and empirical-Bayes LFC shrinkage (`norm_method="hodge"`, `shrinkage="ash"`).
 
 ```r
 # Before (R: DESeq2, no donor CR2 or global RNA-load uncertainty bounds)
@@ -127,21 +129,19 @@ dds <- DESeqDataSetFromMatrix(counts, colData, design = ~ condition + batch)
 res <- results(DESeq(dds), contrast = c("condition", "tumor", "normal"))
 
 # After in R (1 line - accepts counts + colData OR your existing dds / SummarizedExperiment / DGEList)
-# Returns a standard R data.frame (with receipt metadata attached)
+# gamma_scale = 0.25 is built in by default (set gamma_scale = 0 for spike-ins / relative-only)
 res <- quickmaffs_de(
   dds,
   formula = ~ condition + batch + (1 | donor),
-  contrast = c("condition", "tumor", "normal"),
-  gamma_scale = 0.25  # +/- 0.25 log2 SD global RNA-load uncertainty bound
+  contrast = c("condition", "tumor", "normal")
 )
 ```
 
 ```python
-# After in Python (1 line - counts_df is genes x samples)
+# After in Python (1 line - counts_df is genes x samples; gamma_scale=0.25 default built in)
 res = quickmaffs.run_de_dataframe(
     counts_df, meta_df, "~ condition + batch + (1 | donor)",
     contrast=("condition", "tumor", "normal"),
-    gamma_scale=0.25,  # +/- 0.25 log2 SD global RNA-load uncertainty bound
 )
 table = res["summary"]  # tidy DataFrame ready to inspect
 
@@ -152,7 +152,6 @@ res_mc = quickmaffs.run_de_dataframe(
         "tumor_vs_norm": ("condition", "tumor", "normal"),
         "met_vs_norm": ("condition", "met", "normal"),
     },
-    gamma_scale=0.25,
 )
 tidy_df = res_mc["summary"]  # stacked across all contrasts with a leading "contrast" column
 ```
@@ -258,11 +257,16 @@ test_feats = enc.transform(test_obs_pids, test_obs_times, test_obs_Y, target_pat
 Donor-replicated spatial gradients, guide-clustered CRISPR Perturb-seq with leave-one-guide-out (`LOGO`) off-target checks, donor-clustered single-cell multiome cis-linkage via double/debiased ML (`DML-CR2`), and native C++20 quasi-likelihood multinomial / beta-binomial (`QL-CM` / `QL-BB`) alternative splicing.
 
 ```python
-# Spatial transcriptomics: donor-replicated Matern spectral gradient on sparse CSR
-# Expects coordinates in adata.obsm["spatial"] and signed border distance in adata.obs["boundary_dist"]
+# Spatial transcriptomics: donor-replicated Matern spectral gradient on sparse CSR (zero SciPy via quickmaffs.SparseCSR)
+# Either supply precomputed boundary_dist via gradient_col, or let QuickMAFFS compute signed boundary distance
+# automatically via domain_col + target_domain + reference_domain (use FOV-level section_col on multi-FOV CosMx/Xenium)
 res_sp = quickmaffs.run_spatial_anndata(
-    adata, mode="gradient", donor_col="donor_id", gradient_col="boundary_dist",
+    adata, mode="gradient", donor_col="donor_id", section_col="donor_slide_fov",
+    domain_col="niche", target_domain="Tumor", reference_domain="Stroma",
+    background_covariate=cell_area,
 )
+# Also available: run_spatial_gradient_cr2 (direct gene-by-cell CSR), run_spatial_multidf_spectral_cr2,
+# summarize_spatial_border_peaks, run_spatial_lr_niche_cr2, and audit_spatial_negative_controls
 
 # CRISPR Perturb-seq: guide-level CR2 + exact guide permutations + LOGO off-target flagging
 res_pt = quickmaffs.run_perturb_anndata(
@@ -369,16 +373,19 @@ All four examples generate small synthetic datasets, run in under 5 seconds on C
 
 ## Honest Limits & Tradeoffs
 
-- **Starts from quantified tables:** Alignment (`STAR`, `Cell Ranger`), peak calling, and mass-spectrometry peptide quantification remain upstream steps.
-- **Small-cluster conservatism:** Enforcing biological-replicate error bars with very few clusters (e.g., 3 sgRNAs per CRISPR target or 5 clinical cohorts in METABRIC) deliberately trades raw hit count for false-positive control.
-- **Rare-subclone spike detection:** Label-blind outlier-tail screening protects null calibration with a natural ~15% prevalence ceiling on tumour-heavy cohorts; analysts screening common (12%-26%) ectopic spikes against powered normal panels (`n_ctrl >= 10`) can opt into control-referenced cutoffs (see [`AGENTS.md`](https://github.com/bennybuoy/quickmaffs/blob/main/AGENTS.md)).
-- **Extreme single-cell donor imbalance:** When donor cell counts vary by `10x-50x` alongside strong donor correlation, prefer donor-level pseudobulk (`mode="pseudobulk"`) over working-independence cell-level `CR2`.
-- **Small gene panels (`< 30` genes) under asymmetric shifts:** Unsupervised Two-Stage Hodge mode detection needs at least `30` testable expressed genes; for tiny targeted panels, pass an explicit `gamma_scale > 0` or external `size_factors`.
+- **Starts from count or intensity tables:** QuickMAFFS is a statistical inference engine, not a read aligner or peak caller. Alignment (`STAR`, `Cell Ranger`), peak calling, and mass-spectrometry peptide quantification still happen upstream.
+- **Not built for tiny, clean `4 vs 4` bench studies:** QuickMAFFS is built for large, noisy, multi-donor, or clinical cohorts. For a tidy, unclustered `4 vs 4` cell-line or mouse experiment without outliers, `edgeR` and `limma-voom` were designed for that regime and already work well.
+- **Fewer false positives means fewer hits when replicates are scarce:** Putting error bars honestly at the donor, guide, or hospital level is deliberately conservative when you only have 3 CRISPR guides per target or 5 hospital cohorts. You will see fewer raw hits than cell-level or unclustered tools because those extra calls are largely pseudoreplication.
+- **Use pseudobulk when one donor dominates a single-cell atlas:** If a few donors contribute 10x to 50x more cells than everyone else, stick with `mode="pseudobulk"` rather than cell-level models so one mega-donor does not dominate the fit.
+- **Targeted panels under 30 genes need an explicit scale reference:** Automatic compositional shift detection (`norm_method="hodge"`) needs at least 30 expressed genes to tell a global shift apart from noise. For tiny targeted panels, pass housekeeping genes or spike-ins as explicit `size_factors` (and set `gamma_scale` to bound any remaining unmeasured global shift).
+
+*(For deeper statistical edge cases, rare-subclone cutoffs, and parameter guards, see [`AGENTS.md`](https://github.com/bennybuoy/quickmaffs/blob/main/AGENTS.md) and the [Technical Report PDF](https://github.com/bennybuoy/quickmaffs/blob/main/paper/QuickMAFFS_v1_Technical_Report.pdf).)*
 
 ---
 
 ## Documentation & Deep Dives
 
+- **For Biostatisticians & Methodologists (6 Section-by-Section Craft Notes):** [`docs/methods/README.md`](https://github.com/bennybuoy/quickmaffs/blob/main/docs/methods/README.md) (what we tried, what broke, and the exact equations across all six sections)
 - **Technical Report (17-page PDF):** [`paper/QuickMAFFS_v1_Technical_Report.pdf`](https://github.com/bennybuoy/quickmaffs/blob/main/paper/QuickMAFFS_v1_Technical_Report.pdf)
 - **Full 9-Benchmark Validation Dossier:** [`docs/MASTER_VALIDATION_DOSSIER_PUBLIC.md`](https://github.com/bennybuoy/quickmaffs/blob/main/docs/MASTER_VALIDATION_DOSSIER_PUBLIC.md)
 - **Mathematical Method Receipts (`00` to `12`):** [`docs/math_receipts/INDEX.md`](https://github.com/bennybuoy/quickmaffs/blob/main/docs/math_receipts/INDEX.md)
@@ -397,7 +404,7 @@ QuickMAFFS was built independently from late November 2026 across bulk RNA-seq, 
 | **30 Nov 2026** | Initial architecture and statistical specification drafted (Huberised NB-GLM, Bell-McCaffrey cluster-robust `CR2`, global RNA-load scale bounds `gamma_scale`). |
 | **4 Dec 2026** | Core native C++17/OpenMP engine, Python package, and initial core mathematical tests committed. |
 | **6-15 Dec 2026** | Built out clinical Fine-Gray survival and longitudinal landmarking, TMT/GH-16 MNAR proteomics, pan-cancer `SF3B1` splicing, spatial gradients, CRISPR Perturb-seq, single-cell multiome, Cancer Mode oncology, out-of-core million-cell `.h5ad` streaming, and standalone Base-R receipts. |
-| **16 Dec 2026 (`06:54-13:26 UTC`)** | Packaged as `QuickMAFFS v1.0.0` across 6 native libraries, all 9 public benchmarks (including Cancer Mode), Linux x86-64 and Apple Silicon macOS wheels, and Zenodo draft DOI `10.5281/zenodo.25255461` (nearly 3 hours before OpenEvidence created `isocline` at `16:09 UTC` and released `v0.1.0` at `16:44 UTC` on 16 Dec 2026). |
+| **16 Dec 2026 (`06:54-13:26 UTC`)** | Packaged as `QuickMAFFS v1.0.0` across 6 native libraries (expanded to 7 on 17 Dec), all 9 public benchmarks (including Cancer Mode), Linux x86-64 and Apple Silicon macOS wheels, and Zenodo draft DOI `10.5281/zenodo.25255461` (nearly 3 hours before OpenEvidence created `isocline` at `16:09 UTC` and released `v0.1.0` at `16:44 UTC` on 16 Dec 2026). |
 | **17 Dec 2026 (`01:04 UTC`)** | Upgraded the native core to C++20 and added a 7th library (`libquickmaffs_manifold`) integrating and extending `isocline`'s continuous-manifold, Pairwise-Hodge, and asymmetric ASH methods with bounded-RAM disk streaming, Huberised NB + Donor-CR2, and modal-ambiguity safety. |
 | **18-21 Dec 2026** | Landed multi-cohort field hardening (many-covariate C++20 Schur/Woodbury CR2, single-pass multi-contrast, `< 40 ms` VIF preflight, Student-t VB-EM + leak-free `LongitudinalTrajectoryEncoder`, 10/10-modality Base-R receipts, pan-cancer field fixes, `run_de_dataframe()`, thin R/Bioconductor `r/` package, and portable Agent Skill). |
 

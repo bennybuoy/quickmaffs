@@ -126,12 +126,14 @@ def main() -> None:
         "~ condition + (1 | donor)",
         contrast=("condition", "tumor", "normal"),
     )
+    # gamma_scale=0.25 is already the built-in default (+/- 0.25 log2 SD ~ +/- 19%
+    # unmeasured total-RNA shift). Every call still returns both relative p_comp/q_comp
+    # and scale-bounded p_scale/q_scale plus per-gene gamma_star.
     res_bulk = quickmaffs.run_de(
         counts=inputs["counts"],
         X=inputs["X"],
         contrast=inputs["contrast"],
         clusters=inputs["clusters"],
-        gamma_scale=0.25,
     )
 
     n_sig_comp = int(np.sum(res_bulk["q_comp"] <= 0.05))
@@ -169,6 +171,8 @@ def main() -> None:
         h5_path = Path(tmpdir) / "synthetic_lupus_pbmc.h5ad"
         _write_synthetic_h5ad(h5_path, rng)
 
+        # Set gamma_scale=0.0 when external spike-ins are present or when you
+        # explicitly want relative-composition changes only (default is 0.25).
         res_stream = quickmaffs.run_streaming_h5ad(
             h5_path,
             "~ disease",
