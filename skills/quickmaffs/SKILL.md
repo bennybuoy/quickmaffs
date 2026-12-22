@@ -51,7 +51,7 @@ Before fitting any statistical model on a public or clinical dataset, run these 
 | :--- | :--- | :--- | :--- |
 | **Bulk RNA-seq** | `quickmaffs.run_de_dataframe(counts_df, meta_df, formula, contrast=...)` or `quickmaffs.run_de(counts, X, contrast, clusters=...)` | `quickmaffs_de(dds_or_counts, formula = ..., contrast = ...)` | `DESeq2`, `edgeR`, `limma-voom` |
 | **Cancer Mode Oncology** | `quickmaffs.run_oncology_de(...)`, `confined_normal_guard(...)`, `run_composition_controlled_de(...)` | `quickmaffs_oncology(...)` | Bulk tumour-normal DE + manual stroma checks |
-| **Streaming `.h5ad` / scRNA-seq** | `quickmaffs.run_streaming_h5ad(path, formula, contrast, cluster_col=..., mode="pseudobulk"\|"manifold")` | Python recommended (`h5py`) | `anndata` + `decoupler` + `edgeR`, `isocline` |
+| **Streaming `.h5ad` / scRNA-seq** | `quickmaffs.run_streaming_h5ad(path, formula, contrast, cluster_col=..., mode="pseudobulk"\|"manifold")` | Python recommended (`h5py`) | `anndata` + `decoupler` + `edgeR`, cell-level `Scanpy` |
 | **In-memory `AnnData`** | `quickmaffs.run_de_anndata(adata, formula, contrast=..., singlecell_mode="auto"\|"manifold")` | Python recommended | `Scanpy` / `pydeseq2` |
 | **Competing-Risks / Cox Survival** | `quickmaffs.run_survival_dataframe(expr_df, clinical_df, time_col=..., status_col=..., cluster_col=..., mode="finegray"\|"cox")` | `quickmaffs_survival(...)` | `survival::finegray`, `cmprsk` |
 | **Longitudinal Landmarking** | `quickmaffs.run_longitudinal_dataframe(...)`, `LongitudinalTrajectoryEncoder` | `quickmaffs_longitudinal(...)` | `lme4::lmer` + `survival::coxph` |
