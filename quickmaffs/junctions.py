@@ -657,6 +657,8 @@ def build_intron_clusters_from_recount3_jx(
     cnt_paths = _as_path_list(counts_parquet)
     if len(feat_paths) != len(cnt_paths) or len(feat_paths) == 0:
         raise ValueError("features_parquet and counts_parquet must have matching non-empty lengths.")
+    if max_events is not None and int(max_events) < 0:
+        raise ValueError(f"max_events must be >= 0 or None, got {max_events!r}.")
 
     empty_cols = [
         "event_id",
@@ -982,17 +984,21 @@ def build_intron_clusters_from_recount3_jx(
 
     selected_uids: list[int] = []
     selected_cids: list[int] = []
-    for c_i in valid_cids:
-        ulist = sorted(cid_to_uids[c_i], key=lambda u: (uid_starts[u], uid_ends[u]))
-        if max_events is not None and len(selected_uids) + len(ulist) > int(max_events):
-            if len(selected_uids) == 0:
-                ulist = ulist[: int(max_events)]
-            else:
+    if max_events is None or int(max_events) > 0:
+        for c_i in valid_cids:
+            ulist = sorted(cid_to_uids[c_i], key=lambda u: (uid_starts[u], uid_ends[u]))
+            if max_events is not None and len(selected_uids) + len(ulist) > int(max_events):
+                if len(selected_uids) == 0:
+                    ulist = ulist[: int(max_events)]
+                else:
+                    break
+            selected_uids.extend(ulist)
+            selected_cids.extend([c_i] * len(ulist))
+            if max_events is not None and len(selected_uids) >= int(max_events):
                 break
-        selected_uids.extend(ulist)
-        selected_cids.extend([c_i] * len(ulist))
-        if max_events is not None and len(selected_uids) >= int(max_events):
-            break
+
+    if not selected_uids:
+        return _empty_result(sample_ids_out)
 
     E = len(selected_uids)
     uid_to_row = np.full(M, -1, dtype=np.int64)
@@ -1006,9 +1012,15 @@ def build_intron_clusters_from_recount3_jx(
     np.add.at(k_inc, (row_idx[in_sel], cols_f[in_sel]), vals_f[in_sel])
 
     uniq_sel_cids = sorted(set(selected_cids))
-    cid_to_local = {c_i: idx for idx, c_i in enumerate(uniq_sel_cids)}
-    cluster_dense = cluster_mat[uniq_sel_cids, :].toarray()
-    row_local_cid = np.asarray([cid_to_local[c_i] for c_i in selected_cids], dtype=np.int64)
+    cid_to_local = np.full(C_total, -1, dtype=np.int64)
+    for local_i, c_i in enumerate(uniq_sel_cids):
+        cid_to_local[c_i] = local_i
+    cluster_dense = np.zeros((len(uniq_sel_cids), N), dtype=np.float64)
+    if cids_f.size > 0:
+        loc_c = cid_to_local[cids_f.astype(np.int64)]
+        in_sel_c = loc_c >= 0
+        np.add.at(cluster_dense, (loc_c[in_sel_c], cols_f[in_sel_c]), vals_f[in_sel_c])
+    row_local_cid = cid_to_local[np.asarray(selected_cids, dtype=np.int64)]
     n_tot = np.ascontiguousarray(cluster_dense[row_local_cid], dtype=np.float64)
 
     if sample_ids is not None:

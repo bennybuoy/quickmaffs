@@ -985,3 +985,57 @@ def test_wave3_codex_astra_10_edge_cases(tmp_path):
         cell_mask=km1, chunk_cells=7, gamma_scale=0.0,
     )
     assert float(r_1to1["lfc_log2"][0]) > 1.5
+
+
+def test_wave3_junctions_recount3_step5_pure_numpy_and_max_events_guard(tmp_path):
+    pa = pytest.importorskip("pyarrow")
+    pq = pytest.importorskip("pyarrow.parquet")
+    from quickmaffs.junctions import build_intron_clusters_from_recount3_jx
+
+    feat_pq = tmp_path / "mini_feat.parquet"
+    cnt_pq = tmp_path / "mini_cnt.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "jx_row_idx": [0, 1, 2],
+                "chromosome": ["chr1", "chr1", "chr1"],
+                "strand": ["+", "+", "+"],
+                "start": [100, 100, 100],
+                "end": [200, 300, 400],
+                "gene_names": ["GENE_A", "GENE_A", "GENE_A"],
+            }
+        ),
+        feat_pq,
+    )
+    cnt_rows = []
+    for s_i in range(4):
+        rail = 1000 + s_i
+        cnt_rows.append((0, rail, 20 + 5 * s_i))
+        cnt_rows.append((1, rail, 20))
+        cnt_rows.append((2, rail, 30 - 5 * s_i))
+    pq.write_table(
+        pa.table(
+            {
+                "jx_row_idx": [r[0] for r in cnt_rows],
+                "rail_id": [r[1] for r in cnt_rows],
+                "raw_split_reads": [r[2] for r in cnt_rows],
+            }
+        ),
+        cnt_pq,
+    )
+    k_jx, n_jx, meta_jx, sids_jx = build_intron_clusters_from_recount3_jx(
+        feat_pq, cnt_pq, min_total_reads=10, min_samples=2, min_cluster_ratio=0.01
+    )
+    assert k_jx.shape == (3, 4) and n_jx.shape == (3, 4) and sids_jx.shape == (4,)
+    np.testing.assert_allclose(n_jx[0], np.full(4, 70.0))
+    np.testing.assert_allclose(k_jx.sum(axis=0), n_jx[0])
+
+    # max_events=0 returns clean empty result; negative max_events raises ValueError (no negative slicing)
+    k0, n0, _, _ = build_intron_clusters_from_recount3_jx(
+        feat_pq, cnt_pq, min_total_reads=10, min_samples=2, max_events=0
+    )
+    assert k0.shape == (0, 4) and n0.shape == (0, 4)
+    with pytest.raises(ValueError, match="max_events"):
+        build_intron_clusters_from_recount3_jx(
+            feat_pq, cnt_pq, min_total_reads=10, min_samples=2, max_events=-1
+        )
