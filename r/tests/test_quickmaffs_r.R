@@ -102,7 +102,7 @@ rec_surv <- quickmaffs_receipt(res_surv, feature = "SURV_G1", verify_r = TRUE)
 stopifnot(isTRUE(rec_surv$verified))
 cat("4. Competing-risks survival + LIVE Base-R receipt PASS\n")
 
-# 5. Longitudinal landmarking (Student-t VB-EM)
+# 5. Longitudinal landmarking (Student-t weighted slopes)
 pids <- paste0("LP", seq_len(60L))
 surv_df <- data.frame(
   patient_id = pids,
@@ -133,7 +133,7 @@ res_long <- quickmaffs_longitudinal(
 stopifnot(nrow(res_long) == 2L, "p_slope_given_level" %in% names(res_long))
 rec_long <- quickmaffs_receipt(res_long, feature = "bilirubin", component = "slope_given_level", verify_r = TRUE)
 stopifnot(isTRUE(rec_long$verified))
-cat("5. Longitudinal Student-t VB-EM + LIVE Base-R receipt PASS\n")
+cat("5. Longitudinal Student-t weighted slopes + LIVE Base-R receipt PASS\n")
 
 # 6. Clinical TMT / MNAR Proteomics
 prot <- matrix(rnorm(12L * N, mean = 20, sd = 1.0), nrow = 12L, ncol = N)
@@ -155,13 +155,13 @@ res_prot <- quickmaffs_proteomics(
 stopifnot(nrow(res_prot) == 12L, res_prot$lfc_log2[1] > 1.5)
 rec_prot <- quickmaffs_receipt(res_prot, feature = "PROT_1", verify_r = TRUE)
 stopifnot(isTRUE(rec_prot$verified))
-# Also verify sorted proteomics data.frame still matches original Python donor evidence
+# Also verify sorted proteomics data.frame still matches native result
 res_prot_sorted <- res_prot[order(res_prot$p_raw), , drop = FALSE]
-attr(res_prot_sorted, "quickmaffs_py") <- attr(res_prot, "quickmaffs_py")
+attr(res_prot_sorted, "quickmaffs_native") <- attr(res_prot, "quickmaffs_native")
 rec_prot_sorted <- quickmaffs_receipt(res_prot_sorted, feature = 1L, verify_r = FALSE)
 stopifnot(rec_prot_sorted$feature == res_prot_sorted$feature_id[1])
 stopifnot(abs(rec_prot_sorted$p_param - res_prot_sorted$p_raw[1]) < 1e-12)
-cat("6. Proteomics GH-16 MNAR + sorted receipt + LIVE Base-R receipt PASS\n")
+cat("6. Proteomics censored mixed model + sorted receipt + LIVE Base-R receipt PASS\n")
 
 # 6b. Factor reference-level preservation (relevel: "wildtype" alphabetically after "mutant")
 col_fac <- data.frame(
@@ -224,8 +224,50 @@ rec_spl <- quickmaffs_receipt(res_spl, feature = "JUNC_1", verify_r = TRUE)
 stopifnot(isTRUE(rec_spl$verified))
 cat("7. Alternative splicing QL-CM + LIVE Base-R receipt PASS\n")
 
-# 8. quickmaffs_doctor()
+# 8. Unclustered quickmaffs_de() eb_mode = "auto" (robust_two_sided) vs "upward_safe"
+uncl_meta <- data.frame(
+  condition = factor(rep(c("ctrl", "case"), each = 6L), levels = c("ctrl", "case")),
+  row.names = paste0("U", seq_len(12L))
+)
+mu_u <- matrix(60, nrow = 60L, ncol = 12L)
+mu_u[1:8, 7:12] <- 220
+y_u <- matrix(rpois(60L * 12L, lambda = as.vector(mu_u)), nrow = 60L, ncol = 12L)
+rownames(y_u) <- paste0("UG_", seq_len(60L))
+colnames(y_u) <- rownames(uncl_meta)
+res_auto <- quickmaffs_de(y_u, uncl_meta, ~ condition, contrast = c("condition", "case", "ctrl"))
+res_up <- quickmaffs_de(y_u, uncl_meta, ~ condition, contrast = c("condition", "case", "ctrl"),
+                        eb_mode = "upward_safe")
+stopifnot(nrow(res_auto) == 60L, all(res_auto$q_comp[1:8] < 0.05),
+          all(is.finite(res_auto$p_scale)), all(is.finite(res_up$p_scale)),
+          max(abs(res_auto$df_eff - res_up$df_eff)) > 1e-3)
+cat("8. Unclustered quickmaffs_de() eb_mode=auto vs upward_safe PASS\n")
+
+# 8b. No-intercept formula with random intercept: ~ 0 + condition + (1 | donor)
+# Levels of col_data$condition are c("case", "ctrl"), so unnamed c(1, -1) is case - ctrl.
+res_noint_re <- quickmaffs_de(
+  counts, col_data, ~ 0 + condition + (1 | donor),
+  contrast = c(1, -1), gamma_scale = 0.0
+)
+res_noint_cl <- quickmaffs_de(
+  counts, col_data, ~ 0 + condition,
+  contrast = c(1, -1), cluster_col = "donor", gamma_scale = 0.0
+)
+res_noint_lead <- quickmaffs_de(
+  counts, col_data, ~ (1 | donor) - 1 + condition,
+  contrast = c(1, -1), gamma_scale = 0.0
+)
+stopifnot(
+  max(abs(res_noint_re$lfc_log2 - res_noint_cl$lfc_log2)) < 1e-12,
+  max(abs(res_noint_re$p_comp - res_noint_cl$p_comp)) < 1e-12,
+  max(abs(res_noint_lead$lfc_log2 - res_noint_cl$lfc_log2)) < 1e-12,
+  max(abs(res_noint_lead$p_comp - res_noint_cl$p_comp)) < 1e-12,
+  res_noint_re$lfc_log2[1] > 1.5,
+  res_noint_re$lfc_log2[1] < 3.0
+)
+cat("8b. No-intercept formulas ~ 0 + condition + (1 | donor) and ~ (1 | donor) - 1 + condition parity PASS\n")
+
+# 9. quickmaffs_doctor()
 doc <- quickmaffs_doctor()
 stopifnot(is.list(doc))
-cat("8. quickmaffs_doctor() PASS\n")
-cat("ALL 8 LIVE R HELPER END-TO-END TESTS PASSED!\n")
+cat("9. quickmaffs_doctor() PASS\n")
+cat("ALL 9 LIVE R HELPER END-TO-END TESTS PASSED!\n")

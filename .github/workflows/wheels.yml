@@ -11,19 +11,49 @@ permissions:
 
 jobs:
   build-sdist:
-    name: Build Source Distribution (sdist)
+    name: Build and Clean-Room Verify Source Distribution (sdist)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Build sdist
+      - name: Build sdist, scan for private paths, and verify clean-room build from sdist
         run: |
           python -m pip install --upgrade pip build twine
           python -m build --sdist --outdir dist .
           twine check dist/*.tar.gz
           ls -lh dist/
+          python - <<'PY'
+          import re, tarfile
+          from pathlib import Path
+
+          sdist = next(Path("dist").glob("quickmaffs-*.tar.gz"))
+          bad_re = re.compile(r"/(?:mnt/ioDrive1|home/ben|Users/[A-Za-z0-9_.-]+)")
+          hits = []
+          with tarfile.open(sdist, "r:gz") as tf:
+              for m in tf.getmembers():
+                  if not m.isfile():
+                      continue
+                  if m.name.endswith((".py", ".md", ".cff", ".json", ".toml", ".txt", ".c", ".h", ".cpp", ".hpp", ".R", ".lean")):
+                      data = tf.extractfile(m).read().decode("utf-8", errors="replace")
+                      match = bad_re.search(data)
+                      if match:
+                          hits.append((m.name, match.group(0)))
+          assert not hits, f"Private workstation paths found in sdist: {hits}"
+          print("SDIST_HYGIENE_OK", sdist.name)
+          PY
+          python -m venv /tmp/venv_sdist
+          /tmp/venv_sdist/bin/pip install --quiet "numpy>=1.24"
+          /tmp/venv_sdist/bin/pip install --quiet --no-deps dist/quickmaffs-*.tar.gz
+          (
+            cd /tmp
+            unset PYTHONPATH
+            /tmp/venv_sdist/bin/python -c "import importlib.util, quickmaffs; from quickmaffs._native_loader import REQUIRED_NATIVE_LIBRARIES; assert importlib.util.find_spec('scipy') is None; libs = quickmaffs.list_available_native_libraries(); assert set(REQUIRED_NATIVE_LIBRARIES).issubset(libs), sorted(set(REQUIRED_NATIVE_LIBRARIES) - set(libs)); print('SDIST_INSTALL_16LIBS_OK', len(REQUIRED_NATIVE_LIBRARIES))"
+            /tmp/venv_sdist/bin/quickmaffs doctor
+            /tmp/venv_sdist/bin/quickmaffs verify --out /tmp/verify_sdist.json
+            /tmp/venv_sdist/bin/quickmaffs verify --check-seal /tmp/verify_sdist.json
+          )
       - uses: actions/upload-artifact@v4
         with:
           name: dist-sdist
@@ -45,22 +75,28 @@ jobs:
             bash -lc '
               set -euo pipefail
               PY=/opt/python/cp312-cp312/bin/python
+              gcc --version
               g++ --version
               $PY -m pip install --upgrade pip build wheel auditwheel
               $PY -m build --wheel --outdir /tmp/raw_wheels /io
               auditwheel show /tmp/raw_wheels/*.whl
               auditwheel repair --plat manylinux_2_28_x86_64 -w /io/wheelhouse /tmp/raw_wheels/*.whl
+              auditwheel show /io/wheelhouse/*.whl
               ls -lh /io/wheelhouse/
             '
 
-      - name: Test repaired manylinux wheel across Python 3.10 and 3.13 (zero SciPy, 7 C++20 libs, clean /tmp)
+      - name: Test repaired manylinux wheel across Python 3.10, 3.13, and 3.14 (zero SciPy, 16 C99/C++20 libs, clean /tmp)
         run: |
           docker run --rm \
             -v "$PWD:/io" \
             quay.io/pypa/manylinux_2_28_x86_64 \
             bash -lc '
               set -euo pipefail
-              for pybin in /opt/python/cp310-cp310/bin/python /opt/python/cp313-cp313/bin/python; do
+              for pybin in /opt/python/cp310-cp310/bin/python /opt/python/cp313-cp313/bin/python /opt/python/cp314-cp314/bin/python; do
+                if [ ! -x "$pybin" ]; then
+                  echo "Skipping unavailable $pybin"
+                  continue
+                fi
                 echo "=== Testing manylinux wheel on $pybin ==="
                 VENV=/tmp/venv_$(basename "$(dirname "$(dirname "$pybin")")")
                 rm -rf "$VENV"
@@ -70,14 +106,15 @@ jobs:
                 (
                   cd /tmp
                   unset PYTHONPATH
-                  "$VENV/bin/python" -c "import importlib.util, quickmaffs; assert importlib.util.find_spec(\"scipy\") is None; libs = quickmaffs.list_available_native_libraries(); expected = {\"quickmaffs_core\", \"quickmaffs_sparse\", \"quickmaffs_splicing\", \"quickmaffs_linalg\", \"quickmaffs_exact\", \"quickmaffs_survival\", \"quickmaffs_manifold\"}; assert expected.issubset(libs), sorted(expected - set(libs)); print(\"WHEEL_7LIBS_OK\", len(expected))"
+                  "$VENV/bin/python" -c "import ctypes, importlib.util, quickmaffs; from quickmaffs._native_loader import NATIVE_LIBRARY_SPECS, REQUIRED_NATIVE_LIBRARIES; assert importlib.util.find_spec(\"scipy\") is None; libs = quickmaffs.list_available_native_libraries(); assert len(REQUIRED_NATIVE_LIBRARIES) == 16 and set(REQUIRED_NATIVE_LIBRARIES).issubset(libs), sorted(set(REQUIRED_NATIVE_LIBRARIES) - set(libs)); [assert_sym for base, _, syms in NATIVE_LIBRARY_SPECS for cdll in [ctypes.CDLL(str(libs[base[3:]]))] for assert_sym in [not [s for s in syms if not hasattr(cdll, s)]] if assert_sym or (_ for _ in ()).throw(AssertionError(base))]; print(\"WHEEL_16LIBS_OK\", len(REQUIRED_NATIVE_LIBRARIES))"
                   "$VENV/bin/quickmaffs" doctor
                   "$VENV/bin/quickmaffs" verify --out "/tmp/verify_linux.json"
                   "$VENV/bin/quickmaffs" verify --check-seal "/tmp/verify_linux.json"
                   for v in /io/examples/01_bulk_and_streaming_h5ad.py \
                            /io/examples/02_survival_and_longitudinal.py \
                            /io/examples/03_spatial_perturb_multiome.py \
-                           /io/examples/04_proteomics_and_splicing.py; do
+                           /io/examples/04_proteomics_and_splicing.py \
+                           /io/examples/05_v11_frontiers_and_proofs.py; do
                     "$VENV/bin/python" -c "import runpy, sys; sys.modules[\"scipy\"]=None; runpy.run_path(\"$v\", run_name=\"__main__\")"
                   done
                 )
@@ -142,6 +179,28 @@ jobs:
           python -m build --wheel --outdir raw_wheels .
           delocate-listdeps --all raw_wheels/*.whl
           delocate-wheel --require-archs arm64 -w wheelhouse -v raw_wheels/*.whl
+          python - <<'PY'
+          import pathlib, subprocess, tempfile
+
+          whl = next(pathlib.Path("wheelhouse").glob("quickmaffs-*.whl"))
+          with tempfile.TemporaryDirectory() as td:
+              td_p = pathlib.Path(td)
+              subprocess.run(["wheel", "unpack", "-d", str(td_p), str(whl)], check=True)
+              unpacked = next(td_p.iterdir())
+              changed = False
+              for dylib in sorted(unpacked.rglob("*.dylib")):
+                  out = subprocess.check_output(["otool", "-l", str(dylib)], text=True)
+                  if "/tmp/libomp_12/lib" in out:
+                      subprocess.run(
+                          ["install_name_tool", "-delete_rpath", "/tmp/libomp_12/lib", str(dylib)],
+                          check=True,
+                      )
+                      subprocess.run(["codesign", "--force", "-s", "-", str(dylib)], check=True)
+                      changed = True
+              if changed:
+                  subprocess.run(["wheel", "pack", "-d", str(whl.parent), str(unpacked)], check=True)
+                  print("STRIPPED_TMP_RPATH_AND_REPACKED_RECORD_OK", whl.name)
+          PY
           DEPS="$(delocate-listdeps --all wheelhouse/*.whl)"
           echo "$DEPS"
           if printf '%s\n' "$DEPS" | grep -Eq "/tmp/libomp_12|/opt/homebrew"; then
@@ -159,7 +218,7 @@ jobs:
           test ! -d /tmp/libomp_12
           test ! -f /opt/homebrew/opt/libomp/lib/libomp.dylib
 
-      - name: Test self-contained Apple Silicon wheel on Python 3.12 (zero SciPy, 7 C++20 dylibs, zero Homebrew libomp)
+      - name: Test self-contained Apple Silicon wheel on Python 3.12 (zero SciPy, 16 C99/C++20 dylibs, zero Homebrew libomp)
         run: |
           python -m venv /tmp/venv_mac_test
           /tmp/venv_mac_test/bin/pip install --quiet "numpy>=1.24" "h5py>=3.10" "pandas>=2.0"
@@ -167,14 +226,15 @@ jobs:
           (
             cd /tmp
             unset PYTHONPATH
-            /tmp/venv_mac_test/bin/python -c "import importlib.util, quickmaffs; assert importlib.util.find_spec('scipy') is None; libs = quickmaffs.list_available_native_libraries(); expected = {'quickmaffs_core', 'quickmaffs_sparse', 'quickmaffs_splicing', 'quickmaffs_linalg', 'quickmaffs_exact', 'quickmaffs_survival', 'quickmaffs_manifold'}; assert expected.issubset(libs), sorted(expected - set(libs)); print('MAC_WHEEL_7LIBS_OK', len(expected))"
+            /tmp/venv_mac_test/bin/python -c "import ctypes, importlib.util, quickmaffs; from quickmaffs._native_loader import NATIVE_LIBRARY_SPECS, REQUIRED_NATIVE_LIBRARIES; assert importlib.util.find_spec('scipy') is None; libs = quickmaffs.list_available_native_libraries(); assert len(REQUIRED_NATIVE_LIBRARIES) == 16 and set(REQUIRED_NATIVE_LIBRARIES).issubset(libs), sorted(set(REQUIRED_NATIVE_LIBRARIES) - set(libs)); [(lambda b, syms: [None if hasattr(ctypes.CDLL(str(libs[b[3:]])), s) else (_ for _ in ()).throw(AssertionError(f'{b} missing {s}')) for s in syms])(b, syms) for b, _, syms in NATIVE_LIBRARY_SPECS]; print('MAC_WHEEL_16LIBS_OK', len(REQUIRED_NATIVE_LIBRARIES))"
             /tmp/venv_mac_test/bin/quickmaffs doctor
             /tmp/venv_mac_test/bin/quickmaffs verify --out /tmp/verify_mac_wheel.json
             /tmp/venv_mac_test/bin/quickmaffs verify --check-seal /tmp/verify_mac_wheel.json
             for v in "$GITHUB_WORKSPACE"/examples/01_bulk_and_streaming_h5ad.py \
                      "$GITHUB_WORKSPACE"/examples/02_survival_and_longitudinal.py \
                      "$GITHUB_WORKSPACE"/examples/03_spatial_perturb_multiome.py \
-                     "$GITHUB_WORKSPACE"/examples/04_proteomics_and_splicing.py; do
+                     "$GITHUB_WORKSPACE"/examples/04_proteomics_and_splicing.py \
+                     "$GITHUB_WORKSPACE"/examples/05_v11_frontiers_and_proofs.py; do
               /tmp/venv_mac_test/bin/python -c "import runpy, sys; sys.modules['scipy']=None; runpy.run_path('$v', run_name='__main__')"
             done
           )
@@ -184,21 +244,229 @@ jobs:
           name: dist-macos-arm64
           path: wheelhouse/*.whl
 
+  build-windows-x86_64:
+    name: Build Windows x86_64 Wheel (py3-none, bundled OpenMP)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up MSYS2 UCRT64 GCC/G++ toolchain with OpenMP
+        id: msys2
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: false
+          install: mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-libgomp
+
+      - name: Build Windows x86_64 wheel and bundle MinGW UCRT64 runtime DLLs
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $mingwBin = Join-Path "${{ steps.msys2.outputs.msys2-location }}" "ucrt64\bin"
+          if (-not (Test-Path (Join-Path $mingwBin "gcc.exe"))) {
+            throw "Expected MinGW UCRT64 gcc.exe in $mingwBin"
+          }
+          if (-not (Test-Path (Join-Path $mingwBin "objdump.exe"))) {
+            throw "Expected MinGW UCRT64 objdump.exe in $mingwBin"
+          }
+          $env:MINGW_BIN = $mingwBin
+          $env:PATH = "$mingwBin;$env:PATH"
+          (Get-Command gcc).Source
+          gcc --version
+          g++ --version
+          python -m pip install --upgrade pip build wheel twine
+          New-Item -ItemType Directory -Force -Path raw_wheels, wheelhouse | Out-Null
+          python -m build --wheel --outdir raw_wheels .
+          if ($LASTEXITCODE -ne 0) { throw "Windows wheel build failed with exit code $LASTEXITCODE" }
+          @'
+          import os
+          import pathlib
+          import re
+          import shutil
+          import subprocess
+          import tempfile
+
+          mingw_bin = pathlib.Path(os.environ["MINGW_BIN"])
+          raw_whl = next(pathlib.Path("raw_wheels").glob("quickmaffs-*.whl"))
+          wheelhouse = pathlib.Path("wheelhouse")
+
+          def get_dll_deps(dll_path: pathlib.Path) -> list[str]:
+              out = subprocess.check_output(
+                  [str(mingw_bin / "objdump.exe"), "-p", str(dll_path)],
+                  text=True,
+                  errors="replace",
+              )
+              return re.findall(r"DLL Name:\s+(\S+)", out)
+
+          with tempfile.TemporaryDirectory() as td:
+              td_p = pathlib.Path(td)
+              subprocess.run(["wheel", "unpack", "-d", str(td_p), str(raw_whl)], check=True)
+              unpacked = next(td_p.iterdir())
+              native_dir = unpacked / "quickmaffs" / "_native"
+              built_dlls = sorted(native_dir.glob("quickmaffs_*.dll"))
+              assert len(built_dlls) == 16, f"Expected 16 quickmaffs_*.dll, got {len(built_dlls)}"
+
+              # Recursively collect all MinGW UCRT64 runtime DLLs (libgomp, libstdc++, libgcc, libwinpthread, etc.)
+              queue = list(built_dlls)
+              visited: set[str] = {p.name.lower() for p in built_dlls}
+              bundled_runtime: list[str] = []
+              while queue:
+                  cur = queue.pop(0)
+                  for dep in get_dll_deps(cur):
+                      dep_l = dep.lower()
+                      if dep_l in visited:
+                          continue
+                      visited.add(dep_l)
+                      cand = mingw_bin / dep
+                      if cand.is_file():
+                          dst = native_dir / cand.name
+                          shutil.copy2(cand, dst)
+                          bundled_runtime.append(cand.name)
+                          queue.append(dst)
+
+              # Audit every DLL in _native/ so zero external non-Windows DLLs remain
+              win_sys_prefixes = ("api-ms-win-", "ext-ms-win-")
+              win_sys_exact = {
+                  "kernel32.dll",
+                  "msvcrt.dll",
+                  "ucrtbase.dll",
+                  "advapi32.dll",
+                  "user32.dll",
+                  "ws2_32.dll",
+                  "ntdll.dll",
+                  "shell32.dll",
+                  "ole32.dll",
+                  "bcrypt.dll",
+              }
+              present_local = {p.name.lower() for p in native_dir.glob("*.dll")}
+              unbundled = []
+              for dll in sorted(native_dir.glob("*.dll")):
+                  for dep in get_dll_deps(dll):
+                      dl = dep.lower()
+                      if dl in present_local or dl in win_sys_exact or dl.startswith(win_sys_prefixes):
+                          continue
+                      unbundled.append((dll.name, dep))
+              assert not unbundled, f"Unbundled non-system DLL dependencies: {unbundled}"
+              print("BUNDLED_MINGW_RUNTIME_DLLS", sorted(bundled_runtime))
+              subprocess.run(["wheel", "pack", "-d", str(wheelhouse), str(unpacked)], check=True)
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { throw "Windows wheel repair script failed with exit code $LASTEXITCODE" }
+          Get-ChildItem wheelhouse\quickmaffs-*-py3-none-win_amd64.whl
+          twine check wheelhouse\*.whl
+
+      - name: Hide MSYS2 UCRT64 toolchain to prove 100% self-contained Windows wheel
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $mingwBin = Join-Path "${{ steps.msys2.outputs.msys2-location }}" "ucrt64\bin"
+          if (Test-Path $mingwBin) {
+            Rename-Item -Path $mingwBin -NewName "bin_hidden"
+          }
+          if (Test-Path $mingwBin) {
+            throw "$mingwBin still exists!"
+          }
+          if ($env:PATH -like "*msys64*") {
+            throw "MSYS2 still present in PATH: $env:PATH"
+          }
+
+      - name: Test self-contained Windows wheel on Python 3.12 (zero SciPy, 16 C99/C++20 DLLs, zero MSYS2)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          # Strip any preinstalled MinGW/Strawberry/MSYS2 directories from PATH to guarantee zero external GCC DLLs
+          $cleanPath = ($env:PATH -split ';' | Where-Object {
+            $_ -and ($_ -notmatch '(?i)(msys|mingw|strawberry|cygwin)')
+          }) -join ';'
+          $env:PATH = $cleanPath
+          $venv = Join-Path $env:TEMP "venv_win_test"
+          if (Test-Path $venv) { Remove-Item -Recurse -Force $venv }
+          python -m venv $venv
+          $vpy = Join-Path $venv "Scripts\python.exe"
+          $vpip = Join-Path $venv "Scripts\pip.exe"
+          $vqm = Join-Path $venv "Scripts\quickmaffs.exe"
+          & $vpip install --quiet "numpy>=1.24" "h5py>=3.10" "pandas>=2.0"
+          $whl = (Get-ChildItem wheelhouse\quickmaffs-*-py3-none-win_amd64.whl)[0].FullName
+          & $vpip install --quiet --no-deps $whl
+          $ws = $env:GITHUB_WORKSPACE
+          $verifyJson = Join-Path $env:TEMP "verify_win_wheel.json"
+          Push-Location $env:TEMP
+          try {
+            $env:PYTHONPATH = ""
+          @'
+          import ctypes
+          import importlib.util
+          from pathlib import Path
+          import quickmaffs
+          from quickmaffs._native_loader import NATIVE_LIBRARY_SPECS, REQUIRED_NATIVE_LIBRARIES
+
+          assert importlib.util.find_spec("scipy") is None
+          libs = quickmaffs.list_available_native_libraries()
+          assert len(REQUIRED_NATIVE_LIBRARIES) == 16 and set(REQUIRED_NATIVE_LIBRARIES).issubset(libs), sorted(
+              set(REQUIRED_NATIVE_LIBRARIES) - set(libs)
+          )
+          bundled_dir = (Path(quickmaffs.__file__).resolve().parent / "_native").resolve()
+          for base, _, syms in NATIVE_LIBRARY_SPECS:
+              logical = base[3:] if base.startswith("lib") else base
+              p = libs[logical].resolve()
+              assert p.parent == bundled_dir and p.suffix.lower() == ".dll", p
+              cdll = ctypes.CDLL(str(p))
+              missing = [s for s in syms if not hasattr(cdll, s)]
+              assert not missing, f"{logical} missing symbols: {missing}"
+          print("WIN_WHEEL_16LIBS_OK", len(REQUIRED_NATIVE_LIBRARIES))
+          '@ | & $vpy -
+            if ($LASTEXITCODE -ne 0) { throw "Windows 16-lib check failed with exit code $LASTEXITCODE" }
+            & $vqm doctor
+            if ($LASTEXITCODE -ne 0) { throw "quickmaffs doctor failed with exit code $LASTEXITCODE" }
+            & $vqm verify --out $verifyJson
+            if ($LASTEXITCODE -ne 0) { throw "quickmaffs verify failed with exit code $LASTEXITCODE" }
+            & $vqm verify --check-seal $verifyJson
+            if ($LASTEXITCODE -ne 0) { throw "quickmaffs verify --check-seal failed with exit code $LASTEXITCODE" }
+            foreach ($script in @(
+              "examples\01_bulk_and_streaming_h5ad.py",
+              "examples\02_survival_and_longitudinal.py",
+              "examples\03_spatial_perturb_multiome.py",
+              "examples\04_proteomics_and_splicing.py",
+              "examples\05_v11_frontiers_and_proofs.py"
+            )) {
+              $full = Join-Path $ws $script
+              Write-Host "=== Running $script on Windows wheel (strict zero-SciPy) ==="
+              & $vpy -c "import runpy, sys; sys.modules['scipy'] = None; runpy.run_path(sys.argv[1], run_name='__main__')" $full
+              if ($LASTEXITCODE -ne 0) { throw "$script failed with exit code $LASTEXITCODE" }
+            }
+          } finally {
+            Pop-Location
+          }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-windows-x86_64
+          path: wheelhouse/*.whl
+
   assemble-dist:
     name: Assemble Verified Release Distribution + SHA256SUMS
-    needs: [build-sdist, build-linux-manylinux, build-macos-arm64]
+    needs: [build-sdist, build-linux-manylinux, build-macos-arm64, build-windows-x86_64]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
         with:
           path: release_dist
           merge-multiple: true
-      - name: Generate SHA256SUMS and validate with twine
+      - name: Verify tag matches package version, run twine check, and validate SHA256SUMS
         run: |
           python -m pip install --quiet twine
           cd release_dist
+          if [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
+            TAG_VER="${GITHUB_REF_NAME#v}"
+            ls -1 "quickmaffs-${TAG_VER}.tar.gz"
+            ls -1 "quickmaffs-${TAG_VER}-"*.whl
+          fi
           twine check *.tar.gz *.whl
           sha256sum *.tar.gz *.whl > DIST_SHA256SUMS.txt
+          sha256sum -c DIST_SHA256SUMS.txt
           cat DIST_SHA256SUMS.txt
           ls -lh
       - uses: actions/upload-artifact@v4

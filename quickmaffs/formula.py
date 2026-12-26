@@ -1062,6 +1062,176 @@ def _is_scalar_missing(val: Any) -> bool:
     return False
 
 
+def _duplicate_column_names(table: Any) -> set[str]:
+    """Return the set of duplicated column names (as strings) for DataFrame-like tables."""
+    if isinstance(table, Mapping) or not hasattr(table, "columns"):
+        return set()
+    counts: dict[str, int] = {}
+    for c in table.columns:
+        k = str(c)
+        counts[k] = counts.get(k, 0) + 1
+    return {k for k, cnt in counts.items() if cnt > 1}
+
+
+def _coerce_pandas_extension_1d(raw_col: Any) -> np.ndarray:
+    """Coerce a 1-D Series/ExtensionArray (including pandas 3.x & PyArrow dtypes) to a clean NumPy array.
+
+    Handles `Int8`..`Int64`, `UInt8`..`UInt64`, `Float32`/`Float64`, `boolean`, `string`/`StringDtype`,
+    and `ArrowDtype` (`int64[pyarrow]`, `double[pyarrow]`, `bool[pyarrow]`, `string[pyarrow]`, etc.)
+    without importing pandas or pyarrow.
+    """
+    if isinstance(raw_col, (np.ma.MaskedArray, np.ndarray)):
+        return raw_col
+    dtype = getattr(raw_col, "dtype", None)
+    dtype_cls = type(dtype).__name__ if dtype is not None else ""
+    dtype_str = str(dtype) if dtype is not None else ""
+    dtype_low = dtype_str.lower()
+    is_arrow = (
+        dtype_cls == "ArrowDtype"
+        or hasattr(dtype, "pyarrow_dtype")
+        or "[pyarrow]" in dtype_low
+    )
+    is_ext_int = dtype_cls in (
+        "Int8Dtype",
+        "Int16Dtype",
+        "Int32Dtype",
+        "Int64Dtype",
+        "UInt8Dtype",
+        "UInt16Dtype",
+        "UInt32Dtype",
+        "UInt64Dtype",
+    ) or (
+        is_arrow
+        and any(
+            tok in dtype_low
+            for tok in ("int8", "int16", "int32", "int64", "uint8", "uint16", "uint32", "uint64")
+        )
+    )
+    is_ext_float = dtype_cls in ("Float32Dtype", "Float64Dtype") or (
+        is_arrow and any(tok in dtype_low for tok in ("float", "double", "halffloat", "decimal"))
+    )
+    is_ext_bool = dtype_cls == "BooleanDtype" or (is_arrow and ("bool" in dtype_low))
+    is_ext_str = (
+        dtype_cls == "StringDtype"
+        or dtype_low in ("string", "str")
+        or (is_arrow and any(tok in dtype_low for tok in ("string", "utf8", "binary")))
+    )
+
+    if hasattr(raw_col, "to_numpy"):
+        if is_ext_float:
+            try:
+                return np.asarray(
+                    raw_col.to_numpy(dtype=np.float64, na_value=np.nan), dtype=np.float64
+                )
+            except TypeError:
+                pass
+        elif is_ext_int:
+            target_dt: Any = np.uint64 if "uint64" in dtype_low else np.int64
+            try:
+                return np.asarray(raw_col.to_numpy(dtype=target_dt))
+            except (TypeError, ValueError):
+                try:
+                    return np.asarray(
+                        raw_col.to_numpy(dtype=np.float64, na_value=np.nan), dtype=np.float64
+                    )
+                except TypeError:
+                    pass
+        elif is_ext_bool:
+            try:
+                return np.asarray(raw_col.to_numpy(dtype=bool), dtype=bool)
+            except (TypeError, ValueError):
+                pass
+        elif is_ext_str:
+            try:
+                arr_s = np.asarray(raw_col.to_numpy(dtype=object), dtype=object)
+                if arr_s.size > 0 and any(hasattr(v, "as_py") for v in arr_s.flat):
+                    out_s = np.empty(arr_s.shape, dtype=object)
+                    out_s.flat[:] = [v.as_py() if hasattr(v, "as_py") else v for v in arr_s.flat]
+                    return out_s
+                return arr_s
+            except TypeError:
+                pass
+        arr = np.asarray(raw_col.to_numpy())
+        if arr.dtype == object and arr.size > 0 and any(hasattr(v, "as_py") for v in arr.flat):
+            unboxed = [v.as_py() if hasattr(v, "as_py") else v for v in arr.flat]
+            if all(isinstance(v, (bool, np.bool_)) for v in unboxed):
+                return np.asarray(unboxed, dtype=bool).reshape(arr.shape)
+            if all(
+                isinstance(v, (int, np.integer)) and not isinstance(v, (bool, np.bool_))
+                for v in unboxed
+            ):
+                return np.asarray(unboxed, dtype=np.int64).reshape(arr.shape)
+            if all(
+                isinstance(v, (int, float, np.integer, np.floating))
+                and not isinstance(v, (bool, np.bool_))
+                for v in unboxed
+            ):
+                return np.asarray(unboxed, dtype=np.float64).reshape(arr.shape)
+            out_o = np.empty(arr.shape, dtype=object)
+            out_o.flat[:] = unboxed
+            return out_o
+        return arr
+    return np.asarray(raw_col)
+
+
+def _snap_block_constant_noise(
+    vals: np.ndarray,
+    block_groups: Sequence[np.ndarray],
+    *,
+    rtol: float = 1e-12,
+) -> np.ndarray:
+    """Snap IEEE-754 floating-point aggregation noise (e.g. `groupby('donor').mean()`) on block-constant float64 covariates.
+
+    When a numeric covariate is constant within every block of a supplied partition up to
+    relative IEEE-754 rounding tolerance, replaces each block's entries with a single exact,
+    permutation-invariant float64 representative (`mean(sort(block_vals))`).
+    """
+    arr = np.asarray(vals, dtype=np.float64)
+    if arr.ndim != 1 or arr.size < 2 or not block_groups:
+        return arr
+    col_absmax = float(np.max(np.abs(arr)))
+    if not math.isfinite(col_absmax) or col_absmax <= 0.0:
+        return arr
+    col_ptp = float(np.ptp(arr))
+
+    out = arr
+    for grp in block_groups:
+        if grp is None or len(grp) != arr.size:
+            continue
+        buckets: dict[tuple[Any, Any], list[int]] = {}
+        for idx_i, raw_b in enumerate(grp):
+            b_val = raw_b.item() if isinstance(raw_b, np.generic) else raw_b
+            buckets.setdefault(_canonical_key(b_val), []).append(idx_i)
+        if len(buckets) >= arr.size:
+            continue
+
+        all_blocks_const = True
+        any_noise = False
+        block_snaps: list[tuple[np.ndarray, float]] = []
+        for idx_list in buckets.values():
+            if len(idx_list) < 2:
+                continue
+            idx_arr = np.asarray(idx_list, dtype=np.int64)
+            v_b = out[idx_arr]
+            span_b = float(np.ptp(v_b))
+            if span_b == 0.0:
+                continue
+            scale_b = max(float(np.max(np.abs(v_b))), col_absmax)
+            tol_b = rtol * scale_b
+            if span_b > tol_b or (col_ptp > tol_b and span_b > 1e-10 * col_ptp):
+                all_blocks_const = False
+                break
+            any_noise = True
+            block_snaps.append((idx_arr, float(np.mean(np.sort(v_b)))))
+
+        if all_blocks_const and any_noise:
+            if out is arr:
+                out = arr.copy()
+            for idx_arr, rep in block_snaps:
+                out[idx_arr] = rep
+    return out
+
+
 def _extract_column_values(
     metadata: Any,
     col_name: str,
@@ -1069,6 +1239,10 @@ def _extract_column_values(
     row_perm: np.ndarray | None = None,
 ) -> tuple[np.ndarray, bool]:
     """Extract a validated 1-D numpy array for `col_name` without losing missingness or masks."""
+    if col_name in _duplicate_column_names(metadata):
+        raise ValueError(
+            f"Metadata contains duplicate column name {col_name!r}; disambiguate or drop duplicate columns."
+        )
     raw_col = metadata[col_name]
     is_explicit_cat = hasattr(raw_col, "cat") or (
         hasattr(raw_col, "categories") and hasattr(raw_col, "codes")
@@ -1121,7 +1295,7 @@ def _extract_column_values(
             row_perm = None
 
         if hasattr(raw_col, "to_numpy"):
-            arr = np.asarray(raw_col.to_numpy())
+            arr = _coerce_pandas_extension_1d(raw_col)
         elif isinstance(raw_col, list) and len(raw_col) > 0:
             kinds_col: set[str] = set()
             for _v in raw_col:
@@ -1196,6 +1370,12 @@ def _metadata_schema(metadata: Any) -> tuple[set[str], int, Any]:
                 if v.ndim != 1:
                     raise ValueError(f"metadata column {k!r} must be 1-D, got shape {v.shape}.")
                 cur_len = int(v.shape[0])
+            elif hasattr(v, "to_numpy") and hasattr(v, "__len__"):
+                if getattr(v, "ndim", 1) != 1:
+                    raise ValueError(
+                        f"metadata column {k!r} must be 1-D, got shape {getattr(v, 'shape', None)}."
+                    )
+                cur_len = int(len(v))
             else:
                 seq = list(v)
                 cur_len = len(seq)
@@ -1444,6 +1624,7 @@ def design_from_formula(
     contrasts: Mapping[str, str | tuple[str, Any, Any] | Mapping[str, float]] | None = None,
     reference_levels: Mapping[str, Any] | None = None,
     _row_perm: np.ndarray | None = None,
+    _snap_clusters: Any = None,
 ) -> dict[str, Any]:
     """Build a full-rank float64 design matrix `X`, clusters, and contrast(s) from a Wilkinson formula.
 
@@ -1504,6 +1685,13 @@ def design_from_formula(
             f"Formula references missing metadata column(s): {missing_cols!r}. "
             f"Available columns: {sorted(avail_cols)!r}."
         )
+    dup_cols = _duplicate_column_names(metadata)
+    bad_dups = [c for c in needed_cols if c in dup_cols]
+    if bad_dups:
+        raise ValueError(
+            f"Metadata contains duplicate column name(s) referenced by formula: {bad_dups!r}. "
+            f"Disambiguate or drop duplicate columns before parsing."
+        )
 
     N = int(_row_perm.size) if _row_perm is not None else n_rows
 
@@ -1525,6 +1713,29 @@ def design_from_formula(
     if spec.cluster_var is not None:
         cl_arr, _ = _extract_column_values(accessor, spec.cluster_var, row_perm=_row_perm)
         clusters = np.asarray(cl_arr).copy()
+
+    # Snap IEEE-754 floating-point aggregation noise (e.g. `groupby('donor').mean()`)
+    # on numeric float64 covariates that are constant within cluster/categorical blocks.
+    snap_groups: list[np.ndarray] = []
+    if clusters is not None:
+        snap_groups.append(clusters)
+    if _snap_clusters is not None:
+        snap_groups.append(np.asarray(_snap_clusters))
+    for var in spec.variables:
+        kind_v, vals_v, _ = var_data[var]
+        if kind_v == "categorical":
+            snap_groups.append(vals_v)
+    if snap_groups:
+        for var in spec.variables:
+            kind_v, vals_v, lvls_v = var_data[var]
+            if kind_v == "numeric":
+                snapped = _snap_block_constant_noise(vals_v, snap_groups)
+                if float(np.ptp(snapped)) == 0.0:
+                    raise ValueError(
+                        f"Numeric column {var!r} is constant (zero variance after snapping "
+                        f"IEEE-754 floating-point aggregation noise)."
+                    )
+                var_data[var] = (kind_v, snapped, lvls_v)
 
     col_arrays: list[np.ndarray] = []
     column_names: list[str] = []
@@ -1721,6 +1932,7 @@ def from_anndata(
     layer: str | None = None,
     reference_levels: Mapping[str, Any] | None = None,
     transpose: bool = True,
+    _snap_clusters: Any = None,
 ) -> dict[str, Any]:
     """Duck-typed AnnData adapter producing inputs ready for `run_de` or `fit_singlecell_cr2`.
 
@@ -1760,6 +1972,7 @@ def from_anndata(
         contrast=contrast,
         contrasts=contrasts,
         reference_levels=reference_levels,
+        _snap_clusters=_snap_clusters,
     )
     if des["X"].shape[0] != n_obs:
         raise ValueError(
@@ -1879,6 +2092,7 @@ def from_dataframe(
     contrast: str | tuple[str, Any, Any] | Mapping[str, float] | None = None,
     contrasts: Mapping[str, str | tuple[str, Any, Any] | Mapping[str, float]] | None = None,
     reference_levels: Mapping[str, Any] | None = None,
+    _snap_clusters: Any = None,
 ) -> dict[str, Any]:
     """Build QuickMAFFS inputs from a `(G, N)` counts/expression DataFrame or ndarray + metadata.
 
@@ -1889,7 +2103,13 @@ def from_dataframe(
     has_df_cols = hasattr(df_or_counts, "columns") and hasattr(df_or_counts, "index")
     if has_df_cols:
         col_list = [x.item() if isinstance(x, np.generic) else x for x in df_or_counts.columns]
-        raw_vals = df_or_counts.to_numpy() if hasattr(df_or_counts, "to_numpy") else np.asarray(df_or_counts)
+        if hasattr(df_or_counts, "to_numpy"):
+            try:
+                raw_vals = df_or_counts.to_numpy(dtype=np.float64, na_value=np.nan)
+            except TypeError:
+                raw_vals = df_or_counts.to_numpy()
+        else:
+            raw_vals = np.asarray(df_or_counts)
         counts_arr = np.ascontiguousarray(raw_vals, dtype=np.float64)
         if counts_arr.ndim != 2:
             raise ValueError(f"df_or_counts must be 2-D (G, N), got shape {counts_arr.shape}.")
@@ -1899,6 +2119,10 @@ def from_dataframe(
         col_keys = [_canonical_key(c) for c in col_list]
         if len(set(col_keys)) != N:
             raise ValueError("df_or_counts contains duplicate sample column names.")
+        feat_list = [x.item() if isinstance(x, np.generic) else x for x in df_or_counts.index]
+        feat_keys = [_canonical_key(f) for f in feat_list]
+        if len(set(feat_keys)) != G:
+            raise ValueError("df_or_counts contains duplicate feature identifiers in index.")
     else:
         counts_arr = np.ascontiguousarray(np.asarray(df_or_counts, dtype=np.float64))
         if counts_arr.ndim != 2:
@@ -1918,6 +2142,7 @@ def from_dataframe(
         contrasts=contrasts,
         reference_levels=reference_levels,
         _row_perm=row_perm,
+        _snap_clusters=_snap_clusters,
     )
     if des["X"].shape[0] != N:
         raise ValueError(

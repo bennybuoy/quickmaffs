@@ -24,3 +24,12 @@ verify.json
 .agents/
 .aws/
 .codex/
+
+# In-place R native builds
+r/src/*.o
+r/src/*.so
+r/src/*.dll
+r/src/*.dylib
+
+# Lean 4 build cache
+formal/.lake

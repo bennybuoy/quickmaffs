@@ -1,0 +1,24 @@
+CXX_STD = CXX20
+PKG_CPPFLAGS = -Iinclude
+PKG_CFLAGS = $(SHLIB_OPENMP_CFLAGS)
+PKG_CXXFLAGS = $(SHLIB_OPENMP_CXXFLAGS)
+PKG_LIBS = $(SHLIB_OPENMP_CXXFLAGS) -lm
+# Respect R's toolchain configuration. For an optimised build set
+# CFLAGS = -O3 and CXX20FLAGS = -O3 in R_MAKEVARS_USER.
+
+all: $(SHLIB)
+quickmaffs_overlap.o: qm_bridge.h qm_glmm.h
+interface.o: kernels.h interface_v20.h
+interface_v20.o: interface_v20.h qm_robust_eb.h qm_continuous.h qm_glmm_eb.h
+interface_split.o: interface_v20.h qm_thinning.h qm_spatial.h
+interface_multiomic.o: interface_v20.h qm_joint_multiomic.h
+interface_causal.o: interface_v20.h qm_causal_sens.h
+interface_proof.o: interface_v20.h qm_proof_carrier.h
+quickmaffs_robust_eb.o: qm_robust_eb.h
+quickmaffs_continuous.o: qm_continuous.h
+quickmaffs_glmm_eb.o: qm_glmm_eb.h
+quickmaffs_thinning.o: qm_thinning.h
+quickmaffs_spatial.o: qm_spatial.h
+quickmaffs_joint_multiomic.o: qm_joint_multiomic.h
+quickmaffs_causal_sens.o: qm_causal_sens.h
+quickmaffs_proof_carrier.o: qm_proof_carrier.h

@@ -1215,17 +1215,45 @@ def _one_sided_scale_tail(
     abs_d = np.abs(da)
     scalar_gamma = bool(np.all(ga == ga[0]))
 
-    if use_native and scalar_gamma and has_core_symbol("quickmaffs_scale_propagated_pvalues_f64"):
-        two_sided = scale_propagated_pvalues_native(
-            lfc_log2=abs_d,
-            se_log2=sa,
-            df=dfa,
-            gamma_scale=float(ga[0]),
-            mu_scale_shift=0.0,
-            lfc_threshold=0.0,
-            n_threads=n_threads,
-        )["p_scale"]
-        s_abs = 0.5 * np.clip(two_sided, 0.0, 1.0)
+    if use_native and has_core_symbol("quickmaffs_scale_propagated_pvalues_f64"):
+        if scalar_gamma:
+            two_sided = scale_propagated_pvalues_native(
+                lfc_log2=abs_d,
+                se_log2=sa,
+                df=dfa,
+                gamma_scale=float(ga[0]),
+                mu_scale_shift=0.0,
+                lfc_threshold=0.0,
+                n_threads=n_threads,
+            )["p_scale"]
+            s_abs = 0.5 * np.clip(two_sided, 0.0, 1.0)
+        else:
+            # Exact homogeneity: P(s*T_df + g*Z >= d) == P((s/g)*T_df + 1*Z >= d/g) for g > 0.
+            s_abs = np.empty_like(abs_d)
+            g_zero = ga == 0.0
+            if np.any(g_zero):
+                two_0 = scale_propagated_pvalues_native(
+                    lfc_log2=abs_d[g_zero],
+                    se_log2=sa[g_zero],
+                    df=dfa[g_zero],
+                    gamma_scale=0.0,
+                    mu_scale_shift=0.0,
+                    lfc_threshold=0.0,
+                    n_threads=n_threads,
+                )["p_scale"]
+                s_abs[g_zero] = 0.5 * np.clip(two_0, 0.0, 1.0)
+            g_pos = ~g_zero
+            if np.any(g_pos):
+                two_1 = scale_propagated_pvalues_native(
+                    lfc_log2=abs_d[g_pos] / ga[g_pos],
+                    se_log2=sa[g_pos] / ga[g_pos],
+                    df=dfa[g_pos],
+                    gamma_scale=1.0,
+                    mu_scale_shift=0.0,
+                    lfc_threshold=0.0,
+                    n_threads=n_threads,
+                )["p_scale"]
+                s_abs[g_pos] = 0.5 * np.clip(two_1, 0.0, 1.0)
     else:
         p_zero = _pure_student_sf_ratio(abs_d, sa, dfa)
         pos_g = ga > 0.0

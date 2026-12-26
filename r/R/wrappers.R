@@ -1,7 +1,3 @@
-# ---------------------------------------------------------------------------
-# Internal Conversion & Alignment Helpers (Zero Pandas Required in Python)
-# ---------------------------------------------------------------------------
-
 .qm_formula_str <- function(formula) {
   if (inherits(formula, "formula")) {
     return(paste(trimws(deparse(formula, width.cutoff = 500L)), collapse = " "))
@@ -10,161 +6,6 @@
     return(trimws(formula))
   }
   stop("`formula` must be an R formula (e.g. `~ condition + batch`) or a single character string.", call. = FALSE)
-}
-
-.qm_py_contrast <- function(contrast) {
-  if (is.null(contrast)) {
-    return(NULL)
-  }
-  if (is.character(contrast)) {
-    if (length(contrast) == 1L) {
-      return(reticulate::r_to_py(contrast[[1L]]))
-    }
-    if (length(contrast) == 3L) {
-      return(reticulate::tuple(contrast[[1L]], contrast[[2L]], contrast[[3L]]))
-    }
-    stop(
-      "Character `contrast` must have length 1 (column/variable name) or length 3 (c('var', 'case', 'ref')).",
-      call. = FALSE
-    )
-  }
-  if (is.numeric(contrast) && !is.null(names(contrast)) && all(nzchar(names(contrast)))) {
-    return(reticulate::r_to_py(stats::setNames(as.list(as.numeric(contrast)), names(contrast))))
-  }
-  if (is.list(contrast) && !is.null(names(contrast)) && all(nzchar(names(contrast)))) {
-    return(reticulate::r_to_py(contrast))
-  }
-  stop(
-    "`contrast` must be a column name string, c('var', 'case', 'ref'), or a named numeric weight vector.",
-    call. = FALSE
-  )
-}
-
-.qm_py_contrasts <- function(contrasts) {
-  if (is.null(contrasts)) {
-    return(NULL)
-  }
-  if (!is.list(contrasts) || length(contrasts) == 0L ||
-      is.null(names(contrasts)) || any(!nzchar(names(contrasts)))) {
-    stop("`contrasts` must be a non-empty named list of contrast specifications.", call. = FALSE)
-  }
-  reticulate::py_dict(
-    keys = as.list(names(contrasts)),
-    values = lapply(contrasts, .qm_py_contrast),
-    convert = FALSE
-  )
-}
-
-.qm_factor_reference_levels <- function(meta, formula_str, qm, user_ref_levels = NULL) {
-  spec <- qm$parse_formula(formula_str)
-  vars <- as.character(reticulate::py_to_r(spec$variables))
-  formula_refs <- reticulate::py_to_r(spec$reference_levels)
-  formula_ref_names <- if (is.list(formula_refs)) names(formula_refs) else character(0L)
-
-  refs <- list()
-  for (v in vars) {
-    if (!(v %in% names(meta))) next
-    if (v %in% formula_ref_names) next
-    col <- meta[[v]]
-    if (is.factor(col)) {
-      lvls <- levels(col)
-      obs <- unique(as.character(col[!is.na(col)]))
-      first_obs <- lvls[lvls %in% obs]
-      if (length(first_obs) > 0L) {
-        refs[[v]] <- first_obs[[1L]]
-      }
-    }
-  }
-  if (!is.null(user_ref_levels)) {
-    if (!is.list(user_ref_levels) && !is.character(user_ref_levels)) {
-      stop("`reference_levels` must be a named list or named character vector.", call. = FALSE)
-    }
-    u_list <- as.list(user_ref_levels)
-    for (nm in names(u_list)) {
-      refs[[nm]] <- u_list[[nm]]
-    }
-  }
-  if (length(refs) == 0L) {
-    return(NULL)
-  }
-  reticulate::py_dict(
-    keys = as.list(names(refs)),
-    values = lapply(refs, reticulate::r_to_py),
-    convert = FALSE
-  )
-}
-
-.qm_to_py_vec <- function(x, np, force_float = FALSE) {
-  if (is.null(x)) {
-    return(NULL)
-  }
-  if (is.factor(x)) {
-    x <- as.character(x)
-  }
-  n <- length(x)
-  if (is.character(x)) {
-    if (n == 1L) {
-      val <- if (is.na(x[[1L]])) list(NULL) else list(x[[1L]])
-      return(np$asarray(reticulate::r_to_py(val), dtype = "object"))
-    }
-    if (anyNA(x)) {
-      lst <- as.list(x)
-      lst[is.na(x)] <- list(NULL)
-      return(np$asarray(reticulate::r_to_py(lst), dtype = "object"))
-    }
-    return(np$asarray(reticulate::r_to_py(x), dtype = "object"))
-  }
-  if (is.logical(x) && !force_float) {
-    if (anyNA(x)) {
-      lst <- as.list(x)
-      lst[is.na(x)] <- list(NULL)
-      return(np$asarray(reticulate::r_to_py(lst), dtype = "object"))
-    }
-    raw_in <- if (n == 1L) list(x[[1L]]) else x
-    return(np$asarray(reticulate::r_to_py(raw_in), dtype = "bool"))
-  }
-  num <- as.numeric(x)
-  raw_in <- if (n == 1L) list(num[[1L]]) else num
-  np$asarray(reticulate::r_to_py(raw_in), dtype = "float64")
-}
-
-.qm_df_to_py_dict <- function(df, np) {
-  if (!is.data.frame(df)) {
-    df <- as.data.frame(df, stringsAsFactors = FALSE)
-  }
-  if (ncol(df) == 0L) {
-    stop("Metadata / design data frame has zero columns.", call. = FALSE)
-  }
-  cols <- lapply(df, .qm_to_py_vec, np = np)
-  reticulate::py_dict(
-    keys = as.list(names(df)),
-    values = cols,
-    convert = FALSE
-  )
-}
-
-.qm_mat_to_py_2d <- function(mat, np) {
-  if (inherits(mat, "Matrix")) {
-    mat <- as.matrix(mat)
-  } else if (is.data.frame(mat)) {
-    mat <- as.matrix(mat)
-  }
-  if (!is.matrix(mat)) {
-    stop("Expected a 2-D matrix or data.frame of numeric counts/expression values.", call. = FALSE)
-  }
-  storage.mode(mat) <- "double"
-  arr <- np$ascontiguousarray(reticulate::r_to_py(mat), dtype = "float64")
-  if (length(reticulate::py_to_r(arr$shape)) != 2L) {
-    arr <- arr$reshape(reticulate::tuple(as.integer(nrow(mat)), as.integer(ncol(mat))))
-  }
-  arr
-}
-
-.qm_py_str_list <- function(x) {
-  if (is.null(x)) {
-    return(NULL)
-  }
-  reticulate::r_to_py(as.list(as.character(x)))
 }
 
 .qm_align_sample_vec <- function(vec, sample_ids, arg_name) {
@@ -365,48 +206,8 @@
   list(counts = obj, col_data = col_data, formula = formula)
 }
 
-.qm_py_col_to_r <- function(arr) {
-  kind <- as.character(reticulate::py_to_r(arr$dtype$kind))
-  if (kind %in% c("O", "U", "S")) {
-    raw_list <- reticulate::py_to_r(arr$tolist())
-    if (is.list(raw_list)) {
-      return(vapply(raw_list, function(v) if (is.null(v)) NA_character_ else as.character(v), character(1L)))
-    }
-    return(as.character(raw_list))
-  }
-  as.vector(reticulate::py_to_r(arr))
-}
-
-.qm_py_dict_to_df <- function(py_dict) {
-  builtins <- reticulate::import_builtins(convert = FALSE)
-  keys <- as.character(reticulate::py_to_r(builtins$list(py_dict$keys())))
-  r_cols <- stats::setNames(vector("list", length(keys)), keys)
-  for (k in keys) {
-    r_cols[[k]] <- .qm_py_col_to_r(py_dict[[k]])
-  }
-  as.data.frame(r_cols, stringsAsFactors = FALSE, check.names = FALSE)
-}
-
-.qm_result_to_df <- function(res_py, qm, feature_ids = NULL) {
-  builtins <- reticulate::import_builtins(convert = FALSE)
-  py_keys <- as.character(reticulate::py_to_r(builtins$list(res_py$keys())))
-  if ("summary_dict" %in% py_keys) {
-    return(.qm_py_dict_to_df(res_py[["summary_dict"]]))
-  }
-  fids_py <- if (!is.null(feature_ids)) .qm_py_str_list(feature_ids) else NULL
-  cols_py <- qm$formula$`_result_to_columns_dict`(res_py, feature_ids = fids_py)
-  .qm_py_dict_to_df(cols_py)
-}
-
-.qm_wrap_result <- function(df, kind, res_py, extra = list()) {
-  meta <- c(list(kind = kind, res_py = res_py), extra)
-  attr(df, "quickmaffs_py") <- meta
-  class(df) <- c("quickmaffs_result", "data.frame")
-  df
-}
-
 print.quickmaffs_result <- function(x, n = 10L, ...) {
-  meta <- attr(x, "quickmaffs_py")
+  meta <- attr(x, "quickmaffs_native")
   kind <- if (!is.null(meta) && !is.null(meta$kind)) meta$kind else "result"
   cat(sprintf("<QuickMAFFS %s result: %d rows x %d cols>\n", kind, nrow(x), ncol(x)))
   print.data.frame(utils::head(x, n = n), ...)
@@ -421,10 +222,305 @@ print.quickmaffs_receipt <- function(x, ...) {
   invisible(x)
 }
 
-# ---------------------------------------------------------------------------
-# Exported User-Facing Wrappers
-# ---------------------------------------------------------------------------
-
+.codes <- function(x) {
+    stopifnot(!anyNA(x))
+    match(x, sort(unique(x),method="radix"))-1L
+}
+.resolve <- function(x, a) {
+    if (is.character(x) && length(x)==1L) {
+        if (!x %in% names(a$meta)) stop("Unknown metadata column ", x)
+        return(a$meta[[x]])
+    }
+    .qm_align_sample_vec(x, a$sample_ids, "sample vector")
+}
+.qm_has_bar <- function(expr) {
+    if (is.null(expr) || is.atomic(expr) || is.name(expr)) return(FALSE)
+    if (is.call(expr) && identical(expr[[1L]], as.name("|"))) return(TRUE)
+    any(vapply(as.list(expr), .qm_has_bar, logical(1L)))
+}
+.qm_is_rand_intercept <- function(expr) {
+    if (is.call(expr) && identical(expr[[1L]], as.name("(")) && length(expr) == 2L) {
+        inner <- expr[[2L]]
+        if (is.call(inner) && identical(inner[[1L]], as.name("|")) && length(inner) == 3L &&
+            is.numeric(inner[[2L]]) && length(inner[[2L]]) == 1L && inner[[2L]] == 1 &&
+            is.name(inner[[3L]])) {
+            return(as.character(inner[[3L]]))
+        }
+    }
+    NULL
+}
+.qm_strip_rand_intercept <- function(expr) {
+    found <- character(0L)
+    walk <- function(node) {
+        col <- .qm_is_rand_intercept(node)
+        if (!is.null(col)) {
+            found <<- c(found, col)
+            return(NULL)
+        }
+        if (is.call(node) && identical(node[[1L]], as.name("+")) && length(node) == 3L) {
+            lhs <- walk(node[[2L]])
+            rhs <- walk(node[[3L]])
+            if (is.null(lhs)) return(rhs)
+            if (is.null(rhs)) return(lhs)
+            return(call("+", lhs, rhs))
+        }
+        if (is.call(node) && identical(node[[1L]], as.name("-")) && length(node) == 3L) {
+            lhs <- walk(node[[2L]])
+            if (.qm_has_bar(node[[3L]])) stop("Only one random intercept is supported here")
+            if (is.null(lhs)) return(call("-", node[[3L]]))
+            return(call("-", lhs, node[[3L]]))
+        }
+        if (.qm_has_bar(node)) stop("Only one random intercept is supported here")
+        node
+    }
+    rhs_clean <- walk(expr)
+    if (length(found) > 1L) stop("Only one random intercept is supported here")
+    if (is.null(rhs_clean)) rhs_clean <- 1
+    list(rhs = rhs_clean, cluster = if (length(found) == 1L) found[1L] else NULL)
+}
+.design <- function(a, formula, cluster=NULL) {
+    f_str <- .qm_formula_str(formula)
+    if (!startsWith(f_str,"~")) f_str <- paste("~",f_str)
+    f_parsed <- stats::as.formula(f_str)
+    rhs_expr <- f_parsed[[length(f_parsed)]]
+    stripped <- .qm_strip_rand_intercept(rhs_expr)
+    if (!is.null(stripped$cluster)) {
+        if (!is.null(cluster)) stop("Supply clustering only once")
+        cluster <- stripped$cluster
+    }
+    f <- stats::as.formula(call("~", stripped$rhs), env = environment(f_parsed))
+    meta <- a$meta
+    for (j in names(meta)) if (is.character(meta[[j]])) meta[[j]] <- factor(meta[[j]])
+    x <- stats::model.matrix(f, meta)
+    if (nrow(x)!=ncol(a$mat) || any(!is.finite(x)) || qr(x)$rank<ncol(x))
+        stop("Incomplete or rank-deficient design")
+    cl <- if(is.null(cluster)) seq_len(nrow(x)) else .resolve(cluster,a)
+    list(x=x, id=.codes(cl), meta=meta, f=f)
+}
+.contrast <- function(d, spec) {
+    x <- d$x
+    w <- setNames(numeric(ncol(x)), colnames(x))
+    if (is.numeric(spec)) {
+        if (is.null(names(spec))) {
+            stopifnot(length(spec)==length(w))
+            w[] <- spec
+        } else {
+            stopifnot(all(names(spec) %in% names(w)))
+            w[names(spec)] <- spec
+        }
+    } else if (is.character(spec) && length(spec)==3L) {
+        j <- spec[1]
+        z <- d$meta
+        stopifnot(is.factor(z[[j]]), all(spec[2:3] %in% levels(z[[j]])))
+        z[[j]][1:2] <- spec[2:3]
+        z[2,setdiff(names(z),j)] <- z[1,setdiff(names(z),j),drop=FALSE]
+        m <- stats::model.matrix(d$f,z)
+        w <- m[1,]-m[2,]
+    } else if (is.character(spec) && length(spec)==1L) {
+        k <- if (spec %in% names(w)) match(spec,names(w)) else which(startsWith(names(w),spec))
+        stopifnot(length(k)==1L)
+        w[k] <- 1
+    } else stop("Invalid contrast")
+    stopifnot(all(is.finite(w)), any(w!=0))
+    as.double(w)
+}
+.wrap <- function(df,kind,scores=NULL) {
+    attr(df,"quickmaffs_native") <- list(kind=kind, scores=scores, ids=df$feature_id,
+                                         contrasts=df$contrast)
+    class(df) <- c("quickmaffs_result","data.frame")
+    df
+}
+.bulk_robust_eb <- function(y, X, w, gr, off_use, fit, c_eff, fast_moments, gamma) {
+    G <- nrow(y); n <- ncol(y); p <- ncol(X)
+    k_grp <- max(gr) + 1L
+    cs_x <- apply(abs(X), 2L, max)
+    cs_x[cs_x == 0] <- 1
+    sv <- svd(sweep(X, 2L, cs_x, "/"))
+    keep <- sv$d > max(sv$d) * .Machine$double.eps * max(dim(X))
+    r <- sum(keep)
+    U_r <- sv$u[, keep, drop = FALSE]
+    V_r <- sv$v[, keep, drop = FALSE]
+    Q <- U_r * sqrt(n)
+    c_work <- drop(crossprod(V_r, w / cs_x) / sv$d[keep]) * sqrt(n)
+    cs <- sqrt(sum(c_work^2))
+    c_unit <- c_work / cs
+    beta_mat <- matrix(fit$beta, nrow = G, ncol = p, byrow = TRUE)
+    beta_mat[!is.finite(beta_mat)] <- 0
+    beta_work <- ((beta_mat %*% t(X)) %*% Q) / n
+    h_ii <- rowSums(U_r^2)
+    thresh <- min(0.5, max(3.0 * r / max(n, 1), 0.025))
+    h_w <- ifelse(h_ii > thresh, sqrt(thresh / pmax(h_ii, 1e-12)), 1.0)
+    sw_hw <- fit$sw * h_w
+    valid_gene <- rowSums(y > 0) >= 2L
+    gmask <- valid_gene & (fit$is_sep == 0)
+    ev <- .Call(C_eval_mc1d, as.integer(c(G, n, r, k_grp, r)), .flat(y), .flat(Q),
+                off_use, .flat(beta_work), fit$phi, fit$phi_raw, sw_hw,
+                if (k_grp > 1L) gr else NULL,
+                c(c_unit, as.double(gmask), as.double(c_eff), as.double(fast_moments)))
+    eb_apply <- valid_gene & (fit$conv != 0) & (ev$within_range != 0) &
+                (ev$rep != 0) & (fit$is_sep == 0) &
+                is.finite(ev$var_sand) & is.finite(ev$df_eff)
+    n_apply <- sum(eb_apply)
+    med_df <- if (n_apply > 0L) stats::median(ev$df_eff[eb_apply]) else 1.0
+    model_prior <- ev$model_var
+    bins <- min(10L, max(1L, n_apply %/% 50L))
+    abund <- log1p(pmax(ev$mean_mu, 0))
+    edges <- if (n_apply > 1L && bins > 1L)
+        stats::quantile(abund[eb_apply], probs = seq_len(bins - 1L) / bins, names = FALSE)
+        else numeric(0)
+    strata <- if (length(edges)) findInterval(abund, edges, left.open = TRUE) else integer(G)
+    off_mat <- matrix(off_use, nrow = G, ncol = n, byrow = TRUE)
+    if (n_apply > 1L && med_df < 30.0) {
+        eta <- beta_work %*% t(Q) + off_mat
+        mu_full <- exp(pmin(pmax(eta, -20), 40))
+        phi_mat <- matrix(fit$phi, nrow = G, ncol = k_grp, byrow = TRUE)
+        for (b in 0:(bins - 1L)) {
+            rows <- which(eb_apply & (strata == b))
+            if (!length(rows)) next
+            trend <- apply(phi_mat[rows, , drop = FALSE], 2L, stats::median)
+            tr_n <- trend[gr + 1L]
+            for (gi in rows) {
+                wg <- sw_hw * mu_full[gi, ] / (1 + tr_n * mu_full[gi, ])
+                gram <- crossprod(Q, Q * wg)
+                diag(gram) <- diag(gram) + 1e-8
+                model_prior[gi] <- sum(c_unit * solve(gram, c_unit))
+            }
+        }
+    }
+    ratio_sm <- ev$var_sand / pmax(model_prior, 1e-18)
+    eb_fit <- eb_apply
+    if (n_apply > 20L) {
+        eb_fit <- eb_fit & (ratio_sm > 1e-3) & (ratio_sm < 1e3)
+        if (sum(eb_fit) < 2L) eb_fit <- eb_apply
+    }
+    var_final <- ev$var_sand
+    df_post <- ev$df_eff
+    if (med_df < 30.0 && sum(eb_fit) > 1L) {
+        rb_c <- quickmaffs_robust_eb(ratio_sm[eb_fit], ev$df_eff[eb_fit])
+        d0_c_cap <- if (is.finite(rb_c$d0)) min(rb_c$d0, 50.0) else 50.0
+        df_pr_c <- rep(d0_c_cap, G)
+        df_pr_c[eb_fit] <- pmin(rb_c$d0_eff, 50.0)
+        df_pr_c[eb_apply & (!eb_fit) & (ratio_sm >= 1e3)] <- 0.0
+        df_pr_l <- df_pr_c
+        df_resid <- n - r
+        if (n_apply >= 3L && df_resid >= 2L) {
+            log_y <- log(pmax(y, 0) + 0.5) - off_mat
+            res_l <- log_y - (log_y %*% U_r) %*% t(U_r)
+            s2_log <- rowSums(res_l^2) / df_resid
+            s2_prior <- rep(1.0, G)
+            for (b in 0:(bins - 1L)) {
+                rw <- which(eb_apply & (strata == b))
+                if (length(rw)) s2_prior[rw] <- max(stats::median(s2_log[rw]), 1e-12)
+            }
+            r_log <- s2_log / pmax(s2_prior, 1e-12)
+            log_fit <- eb_apply & is.finite(r_log) & (r_log > 1e-4) & (r_log < 1e4)
+            if (sum(log_fit) >= 3L) {
+                rb_l <- quickmaffs_robust_eb(r_log[log_fit], rep(as.double(df_resid), sum(log_fit)))
+                d0_l_cap <- if (is.finite(rb_l$d0)) min(rb_l$d0, 50.0) else 50.0
+                df_pr_l <- rep(d0_l_cap, G)
+                df_pr_l[log_fit] <- pmin(rb_l$d0_eff, 50.0)
+                df_pr_l[eb_apply & (!log_fit) & (r_log >= 1e4)] <- 0.0
+            }
+        }
+        df_prior <- pmin(df_pr_c, df_pr_l)
+        post <- (ev$df_eff * ev$var_sand + df_prior * rb_c$s02 * model_prior) /
+                pmax(ev$df_eff + df_prior, 1e-12)
+        var_final[eb_apply] <- post[eb_apply]
+        df_post[eb_apply] <- ev$df_eff[eb_apply] + df_prior[eb_apply]
+    }
+    pv_clean <- ifelse(is.finite(ev$poisson_var), ev$poisson_var, 0.0)
+    var_final <- pmax(var_final, pv_clean)
+    inv_ln2 <- 1.0 / log(2.0)
+    lfc_u <- drop(beta_work %*% c_unit) * inv_ln2
+    se_u <- sqrt(pmax(var_final, 1e-18)) * inv_ln2
+    t_r <- lfc_u / pmax(se_u, 1e-12)
+    p_r <- 2.0 * stats::pt(-abs(t_r), df = df_post)
+    fit$lfc[eb_apply] <- lfc_u[eb_apply] * cs
+    fit$se[eb_apply] <- se_u[eb_apply] * cs
+    fit$t[eb_apply] <- t_r[eb_apply]
+    fit$df[eb_apply] <- df_post[eb_apply]
+    fit$p[eb_apply] <- p_r[eb_apply]
+    keep_sep <- (fit$valid != 0) & (fit$is_sep != 0)
+    fit$valid <- as.double(eb_apply | keep_sep)
+    non_ok <- !(eb_apply | keep_sep)
+    fit$lfc[non_ok] <- 0.0
+    fit$se[non_ok] <- 1e6
+    fit$t[non_ok] <- 0.0
+    fit$df[non_ok] <- 1.0
+    fit$p[non_ok] <- 1.0
+    sp <- .Call(C_scale_p, fit$lfc, fit$se, fit$df, as.double(gamma))
+    fit$total <- sp$total
+    fit$scale <- sp$scale
+    fit$star <- sp$star
+    fit
+}
+.bulk <- function(a,d,w,gamma,groups=NULL,log_offset=NULL,size_factors=NULL,
+                  c_huber=1.8,use_sample_weights=TRUE,fast_moments=TRUE,tmt=FALSE,
+                  eb_mode="auto") {
+    y <- a$mat
+    n <- ncol(y)
+    eb_mode <- match.arg(eb_mode, c("auto", "upward_safe", "robust_two_sided"))
+    stopifnot(length(c_huber)==1L, c_huber>0, is.numeric(y), length(gamma)==1L, is.finite(gamma), gamma>=0)
+    if (any(is.infinite(y))) stop("Infinite measurements are invalid")
+    if (!tmt && any(!is.finite(y) | y<0)) stop("Invalid counts")
+    if (!is.null(size_factors)) {
+        sf <- .resolve(size_factors,a)
+        stopifnot(is.null(log_offset), all(is.finite(sf)), all(sf>0))
+        z <- log(sf)
+        log_offset <- z-mean(z)
+    }
+    if (!is.null(log_offset)) {
+        log_offset <- if(is.matrix(log_offset))
+            .flat(.qm_align_feature_sample_mat(log_offset,a$feature_ids,a$sample_ids,"log_offset"))
+            else as.double(.resolve(log_offset,a))
+        stopifnot(all(is.finite(log_offset)))
+    }
+    if (is.null(groups)) {
+        arm <- .codes(round(drop(d$x %*% w),12))
+        gr <- if (max(arm)<32 && min(tabulate(arm+1L))>=3) arm else integer(n)
+    } else gr <- .codes(.resolve(groups,a))
+    unclustered <- (length(unique(d$id)) == n)
+    eff_eb <- if (eb_mode == "auto") {
+        if (!tmt && unclustered) "robust_two_sided" else "upward_safe"
+    } else eb_mode
+    use_robust_eb <- (!tmt) && unclustered && (eff_eb == "robust_two_sided")
+    c_eff <- c_huber
+    sw_eff <- use_sample_weights
+    if (!tmt && unclustered) {
+        h_raw <- quickmaffs_contrast_arm_leverage(d$x, w)
+        h <- round(h_raw * 1073741824) / 1073741824
+        if (isTRUE(sw_eff) && h > (1.0 / 6.25)) sw_eff <- FALSE
+        if (use_robust_eb && is.finite(c_eff)) c_eff <- c_eff / (1.0 - min(h, 0.5))
+    }
+    fit <- .Call(C_bulk, c(dim(y),ncol(d$x)), .flat(y), .flat(d$x), w, gr, d$id,
+                 log_offset, as.double(c(gamma,c_eff,sw_eff,fast_moments,tmt,use_robust_eb)))
+    if (!is.null(log_offset)) fit$offset <- log_offset
+    if (use_robust_eb) {
+        fit <- .bulk_robust_eb(y, d$x, w, gr, fit$offset, fit, c_eff, fast_moments, gamma)
+    }
+    ok <- as.logical(fit$valid)
+    bh <- function(p) {
+        ans <- ifelse(is.finite(p),1,NA_real_)
+        ans[ok] <- stats::p.adjust(p[ok],"BH")
+        ans
+    }
+    df <- data.frame(feature_id=a$feature_ids,lfc_log2=fit$lfc,se_comp_log2=ifelse(ok,fit$se,NA),
+                     t_stat=fit$t,df_eff=fit$df,testable=ok,p_raw=fit$p)
+    if (!tmt) {
+        neutral <- !ok & is.finite(fit$p)
+        fit$scale[neutral] <- 1
+        fit$star[neutral] <- 0
+        if (gamma==0) fit$scale <- fit$p
+        df$p_comp <- fit$p
+        df$q_comp <- bh(fit$p)
+        df$se_total_log2 <- ifelse(ok,fit$total,NA)
+        df$p_scale <- fit$scale
+        df$q_scale <- bh(fit$scale)
+        df$gamma_star <- fit$star
+        df$gamma_scale <- gamma
+    }
+    list(df=df, scores=if(!tmt) matrix(fit$scores,nrow(y),byrow=TRUE), offset=fit$offset)
+}
 quickmaffs_de <- function(
   counts,
   col_data = NULL,
@@ -442,75 +538,161 @@ quickmaffs_de <- function(
     col_data <- NULL
   }
   extracted <- .qm_extract_bioc_counts(counts, col_data = col_data, formula = formula, assay = assay)
-  if (is.null(extracted$col_data)) {
-    stop("`col_data` is required unless `counts` is a SummarizedExperiment, DESeqDataSet, or DGEList.", call. = FALSE)
-  }
-  if (is.null(extracted$formula)) {
-    stop("`formula` must be supplied (e.g. `~ condition + batch + (1 | donor)`).", call. = FALSE)
-  }
-  if (!is.null(contrast) && !is.null(contrasts)) {
-    stop("Pass either `contrast` or `contrasts`, not both.", call. = FALSE)
-  }
-  if (is.null(contrast) && is.null(contrasts)) {
-    stop("Pass a `contrast` (e.g. c('condition', 'tumor', 'normal')) or named `contrasts` list.", call. = FALSE)
-  }
-
-  aligned <- .qm_align_matrix_and_meta(extracted$counts, extracted$col_data, "counts", "col_data")
-  py <- .qm_py()
-  f_str <- .qm_formula_str(extracted$formula)
-  counts_py <- .qm_mat_to_py_2d(aligned$mat, py$np)
-  meta_py <- .qm_df_to_py_dict(aligned$meta, py$np)
-
-  dots <- list(...)
-  user_refs <- dots$reference_levels
-  dots$reference_levels <- NULL
-  ref_levels_py <- .qm_factor_reference_levels(aligned$meta, f_str, py$qm, user_ref_levels = user_refs)
-
-  call_args <- list(
-    counts_df = counts_py,
-    metadata = meta_py,
-    formula = f_str,
-    gamma_scale = as.numeric(gamma_scale)[[1L]],
-    feature_ids = .qm_py_str_list(aligned$feature_ids),
-    sample_ids = .qm_py_str_list(aligned$sample_ids)
-  )
-  if (!is.null(ref_levels_py)) {
-    call_args$reference_levels <- ref_levels_py
-  }
-  if (!is.null(contrast)) {
-    call_args$contrast <- .qm_py_contrast(contrast)
-  } else {
-    call_args$contrasts <- .qm_py_contrasts(contrasts)
-  }
-  if (!is.null(cluster_col)) {
-    call_args$cluster_col <- as.character(cluster_col)[[1L]]
-  }
-  if (!is.null(clusters)) {
-    if (is.character(clusters) && length(clusters) == 1L) {
-      call_args$clusters <- clusters[[1L]]
-    } else {
-      cl_aligned <- .qm_align_sample_vec(clusters, aligned$sample_ids, "clusters")
-      call_args$clusters <- .qm_to_py_vec(cl_aligned, py$np)
-    }
-  }
-  if (length(dots) > 0L) {
-    call_args <- c(call_args, dots)
-  }
-
-  res_py <- do.call(py$qm$run_de_dataframe, call_args)
-  df <- .qm_result_to_df(res_py, py$qm, feature_ids = aligned$feature_ids)
-  .qm_wrap_result(
-    df,
-    kind = "de",
-    res_py = res_py,
-    extra = list(
-      counts_py = counts_py,
-      feature_ids = aligned$feature_ids,
-      is_multi_contrast = !is.null(contrasts)
-    )
-  )
+    stopifnot(!is.null(extracted$col_data),!is.null(extracted$formula),
+              xor(is.null(contrast),is.null(contrasts)),is.null(cluster_col)||is.null(clusters))
+    a <- .qm_align_matrix_and_meta(extracted$counts,extracted$col_data)
+    d <- .design(a,extracted$formula,if(is.null(cluster_col)) clusters else cluster_col)
+    multi <- !is.null(contrasts)
+    if (!multi) contrasts <- list(contrast)
+    else stopifnot(length(contrasts)>0,!is.null(names(contrasts)),all(nzchar(names(contrasts))),
+                   !anyDuplicated(names(contrasts)))
+    fits <- lapply(contrasts,function(z) .bulk(a,d,.contrast(d,z),gamma_scale,...))
+    df <- do.call(rbind,lapply(fits,"[[","df"))
+    if (multi) df$contrast <- rep(names(contrasts),each=nrow(a$mat))
+    result <- .wrap(df,"bulk",do.call(rbind,lapply(fits,"[[","scores")))
+    attr(result,"offset") <- fits[[1]]$offset
+    result
 }
-
+quickmaffs_survival <- function(
+  expr,
+  clinical,
+  time_col,
+  status_col,
+  cluster_col = NULL,
+  covariate_cols = NULL,
+  mode = "finegray",
+  ...
+) {
+    if (length(list(...))) stop("Unsupported survival options")
+    aligned <- .qm_align_matrix_and_meta(expr,clinical,"expr","clinical")
+    mode <- match.arg(mode,c("finegray","cox"))
+    y <- aligned$mat
+    m <- aligned$meta
+    time <- m[[time_col]]
+    s <- m[[status_col]]
+    stopifnot(!is.factor(s),is.numeric(time),all(is.finite(time)),all(time>=0),length(time)==ncol(y),
+              length(s)==ncol(y), all(s %in% if(mode=="cox") 0:1 else 0:2))
+    ix <- order(time,s==0)
+    id <- if(is.null(cluster_col)) seq_along(s) else .resolve(cluster_col,aligned)
+    if(length(unique(id))<2 || anyNA(id)) stop("Need at least two clusters")
+    z <- if(length(covariate_cols)) as.matrix(m[,covariate_cols,drop=FALSE]) else matrix(0,length(s),0)
+    stopifnot(is.numeric(z),all(is.finite(z)),all(is.finite(y)))
+    one <- function(v) {
+        x <- cbind(v,z)[ix,,drop=FALSE]
+        p <- ncol(x)
+        a <- .Call(C_surv,.flat(x),as.double(time[ix]),as.integer(s[ix]),p)
+        bread <- tryCatch(solve(matrix(a$hessian,p)),error=function(e) matrix(NA_real_,p,p))
+        infl <- drop(matrix(a$score,ncol=p,byrow=TRUE) %*% bread[,1])
+        e <- drop(rowsum(matrix(infl),id[ix],reorder=FALSE))
+        h <- length(e)
+        se <- sqrt(sum(e^2)*h/(h-1))
+        ok <- a$ok==1 && is.finite(se) && se>0
+        scores <- as.double(e+a$beta[1]/h)
+        spa <- if(ok) .Call(C_spa,scores)[1] else NA_real_
+        c(a$beta[1],se,h-1,a$loglik,spa,as.numeric(ok),scores)
+    }
+    out <- t(vapply(seq_len(nrow(y)),function(i) one(y[i,]),numeric(6+length(unique(id)))))
+    df <- data.frame(feature_id=aligned$feature_ids,beta=out[,1],se=out[,2],df_eff=out[,3],
+                     loglik=out[,4],p_el_spa=out[,5],testable=as.logical(out[,6]))
+    df[[if(mode=="cox") "log_hr" else "log_shr"]] <- df$beta
+    df$t_stat <- df$beta/df$se
+    df$p_raw <- ifelse(df$testable,2*stats::pt(-abs(df$t_stat),df$df_eff),NA_real_)
+    df$q_bh <- stats::p.adjust(df$p_raw,"BH")
+    .wrap(df,mode,out[,-(1:6),drop=FALSE])
+}
+quickmaffs_splicing <- function(
+  counts_k,
+  counts_n = NULL,
+  design,
+  formula,
+  contrast,
+  intron_cluster_ids = NULL,
+  donor_col = NULL,
+  method = "auto",
+  ...
+) {
+    a <- .qm_align_matrix_and_meta(counts_k,design)
+    y <- a$mat
+    g <- nrow(y)
+    if (!is.null(counts_n))
+        counts_n <- .qm_align_feature_sample_mat(counts_n,a$feature_ids,a$sample_ids,"counts_n")
+    method <- match.arg(method,c("auto","ql_bb","ql_cm"))
+    cm <- method=="ql_cm" || (method=="auto" && !is.null(intron_cluster_ids))
+    ix <- seq_len(g)
+    idx <- ix
+    offsets <- NULL
+    if (cm) {
+        stopifnot(length(intron_cluster_ids)==g)
+        stopifnot(!anyNA(intron_cluster_ids))
+        idx <- match(intron_cluster_ids,unique(intron_cluster_ids))
+        ix <- order(idx)
+        totals <- rowsum(y,idx)
+        stopifnot(all(tabulate(idx)>=2))
+        offsets <- as.integer(c(0,cumsum(tabulate(idx))))
+        if (!is.null(counts_n) && any(counts_n!=totals[idx,,drop=FALSE]))
+            stop("Inconsistent intron totals")
+    } else {
+        stopifnot(!is.null(counts_n),is.null(intron_cluster_ids),all(counts_n>=y))
+        totals <- counts_n
+    }
+    stopifnot(all(is.finite(y)),all(y>=0),all(is.finite(totals)))
+    d <- .design(a,formula,donor_col)
+    w <- .contrast(d,contrast)
+    # Last orthogonal coordinate carries the tested direction.
+    basis <- qr.Q(qr(matrix(w)),complete=TRUE)
+    p <- length(w)
+    q <- qr.Q(qr(d$x %*% basis[,c(seq_len(p)[-1],1),drop=FALSE]))
+    # In a two-arm intercept design, avoid QR round-off in nearly equal
+    # deviances by constructing the exact group indicator basis directly.
+    if (p==2L && w[1]==0 && all(d$x[,1]==1) && length(unique(d$x[,2]))==2L) {
+        z <- d$x[,2]-mean(d$x[,2])
+        q <- cbind(rep(1/sqrt(ncol(y)),ncol(y)),z/sqrt(sum(z^2)))
+    }
+    q0 <- q[,-p,drop=FALSE]
+    dual <- drop(d$x %*% solve(crossprod(d$x),w))
+    if(sum(q[,p]*dual)<0) q[,p] <- -q[,p]
+    opts <- list(...)
+    if(length(opts) && !identical(names(opts),"phi")) stop("Only phi is supported")
+    phi <- if(is.null(opts$phi)) 0 else opts$phi
+    stopifnot(length(phi) %in% c(1,nrow(totals)),all(is.finite(phi)),all(phi>=0))
+    fit <- .Call(C_splice,c(dim(y),p),.flat(y[ix,,drop=FALSE]),.flat(totals),
+                 .flat(q),.flat(q0),d$id,offsets,rep_len(as.double(phi),nrow(totals)))
+    rev <- order(ix)
+    pi <- matrix(fit$pi,g,byrow=TRUE)[rev,,drop=FALSE]
+    delta <- drop(pi %*% dual)
+    dd <- pmax(0,fit$dd[rev])
+    ratio <- pmax(1,fit$ratio[rev])
+    df <- fit$df[rev]
+    stat <- sign(delta)*sqrt(dd/ratio)
+    ok <- fit$ok[idx]>0 & is.finite(stat) & is.finite(df) & df>0
+    pv <- rep(NA_real_,g)
+    pv[ok] <- 2*stats::pt(-abs(stat[ok]),df[ok])
+    out <- data.frame(feature_id=a$feature_ids,delta_psi=delta,
+                      dev_null=fit$null[idx],dev_full=fit$full[idx],df_eff=df,
+                      t_stat=stat,p_raw=pv,q_bh=stats::p.adjust(pv,"BH"),testable=ok)
+    .wrap(out,if(cm) "ql_cm" else "ql_bb",matrix(fit$scores,g,byrow=TRUE)[rev,,drop=FALSE])
+}
+quickmaffs_proteomics <- function(
+  intensity,
+  design,
+  formula,
+  contrast,
+  cluster_col = NULL,
+  mnar = TRUE,
+  ...
+) {
+    a <- .qm_align_matrix_and_meta(intensity,design)
+    d <- .design(a,formula,cluster_col)
+    w <- .contrast(d,contrast)
+    if (mnar && anyNA(a$mat)) {
+        if (!anyDuplicated(d$id)) stop("Censored mixed models require repeated clusters")
+        fit <- quickmaffs_glmm(a$mat,d$x,w,d$id,...)
+        df <- data.frame(feature_id=a$feature_ids,lfc_log2=fit$delta,se_comp_log2=fit$se,
+                         t_stat=fit$t_stat,df_eff=fit$df,p_raw=fit$p_bh,testable=fit$status==0)
+    } else df <- .bulk(a,d,w,0,tmt=TRUE,...)$df
+    df$q_bh <- stats::p.adjust(df$p_raw,"BH")
+    .wrap(df,"proteomics")
+}
 quickmaffs_oncology <- function(
   counts,
   col_data = NULL,
@@ -533,132 +715,44 @@ quickmaffs_oncology <- function(
     col_data <- NULL
   }
   extracted <- .qm_extract_bioc_counts(counts, col_data = col_data, formula = formula, assay = assay)
-  if (is.null(extracted$col_data) || is.null(extracted$formula) || is.null(contrast)) {
-    stop("`col_data` (or Bioconductor object), `formula`, and `contrast` are required.", call. = FALSE)
-  }
-
-  aligned <- .qm_align_matrix_and_meta(extracted$counts, extracted$col_data, "counts", "col_data")
-  py <- .qm_py()
-  f_str <- .qm_formula_str(extracted$formula)
-  counts_py <- .qm_mat_to_py_2d(aligned$mat, py$np)
-  meta_py <- .qm_df_to_py_dict(aligned$meta, py$np)
-
-  dots <- list(...)
-  user_refs <- dots$reference_levels
-  dots$reference_levels <- NULL
-  ref_levels_py <- .qm_factor_reference_levels(aligned$meta, f_str, py$qm, user_ref_levels = user_refs)
-
-  des_args <- list(formula = f_str, metadata = meta_py, contrast = .qm_py_contrast(contrast))
-  if (!is.null(ref_levels_py)) {
-    des_args$reference_levels <- ref_levels_py
-  }
-  des_py <- do.call(py$qm$design_from_formula, des_args)
-
-  resolve_col_or_vec <- function(val, arg_name, force_float = FALSE) {
-    if (is.null(val)) return(NULL)
-    if (is.character(val) && length(val) == 1L && val %in% names(aligned$meta)) {
-      return(.qm_to_py_vec(aligned$meta[[val]], py$np, force_float = force_float))
+    a <- .qm_align_matrix_and_meta(extracted$counts,extracted$col_data)
+    tumour <- as.logical(.resolve(is_tumor,a))
+    stopifnot(!anyNA(tumour),length(tumour)==ncol(a$mat))
+    rho <- if(is.null(purity)) as.numeric(tumour) else .resolve(purity,a)
+    rho[!tumour] <- 0
+    stopifnot(all(rho>=0 & rho<=1))
+    if (!is.null(batch)) {
+        cells <- table(.resolve(batch,a),tumour)
+        if(any(cells==0)) warning("Some batches lack one tumour arm")
     }
-    aligned_v <- .qm_align_sample_vec(val, aligned$sample_ids, arg_name)
-    .qm_to_py_vec(aligned_v, py$np, force_float = force_float)
-  }
-
-  cl_py <- NULL
-  if (!is.null(cluster_col)) {
-    if (!(cluster_col %in% names(aligned$meta))) {
-      stop(sprintf("cluster_col '%s' not found in col_data.", cluster_col), call. = FALSE)
+    if (!is.null(ploidy_tumor) && is.null(tms) && is.null(rnamp_fold))
+        warning("Ploidy alone does not identify RNA load")
+    if(!is.null(tms) && !is.null(rnamp_fold)) stop("Supply only one RNA-load measure")
+    args <- list(counts=a$mat,col_data=a$meta,formula=extracted$formula,contrast=contrast,
+                 cluster_col=cluster_col,clusters=clusters,...)
+    if (!is.null(tms) || !is.null(rnamp_fold)) {
+        load <- .resolve(if(is.null(tms)) rnamp_fold else tms,a)
+        load[!tumour] <- 1
+        stopifnot(all(load>0))
+        args$size_factors <- colSums(a$mat)/(1-rho+rho*load)
+        if(is.null(args$gamma_scale) && length(unique(load))>1) args$gamma_scale <- .15
     }
-    cl_py <- .qm_to_py_vec(aligned$meta[[cluster_col]], py$np)
-  } else if (!is.null(clusters)) {
-    cl_py <- resolve_col_or_vec(clusters, "clusters")
-  } else {
-    cl_py <- des_py[["clusters"]]
-  }
-
-  is_tumor_py <- resolve_col_or_vec(is_tumor, "is_tumor")
-  purity_py <- resolve_col_or_vec(purity, "purity", force_float = TRUE)
-  cn_py <- NULL
-  if (!is.null(cn_total)) {
-    cn_aligned <- .qm_align_feature_sample_mat(cn_total, aligned$feature_ids, aligned$sample_ids, "cn_total")
-    cn_py <- .qm_mat_to_py_2d(cn_aligned, py$np)
-  }
-
-  call_args <- list(
-    counts = counts_py,
-    X = des_py[["X"]],
-    contrast = des_py[["contrast_vector"]],
-    is_tumor = is_tumor_py,
-    purity = purity_py,
-    ploidy_tumor = resolve_col_or_vec(ploidy_tumor, "ploidy_tumor", force_float = TRUE),
-    tms = resolve_col_or_vec(tms, "tms", force_float = TRUE),
-    rnamp_fold = resolve_col_or_vec(rnamp_fold, "rnamp_fold", force_float = TRUE),
-    cn_total = cn_py,
-    batch = resolve_col_or_vec(batch, "batch"),
-    clusters = cl_py
-  )
-  if (length(dots) > 0L) {
-    call_args <- c(call_args, dots)
-  }
-
-  res_py <- do.call(py$qm$run_oncology_de, call_args)
-  df <- .qm_result_to_df(res_py, py$qm, feature_ids = aligned$feature_ids)
-  .qm_wrap_result(
-    df,
-    kind = "oncology",
-    res_py = res_py,
-    extra = list(
-      counts_py = counts_py,
-      feature_ids = aligned$feature_ids,
-      sample_ids = aligned$sample_ids,
-      cn_total_py = cn_py,
-      purity_py = purity_py,
-      is_tumor_py = is_tumor_py
-    )
-  )
+    total <- do.call(quickmaffs_de,args)
+    if(!is.null(cn_total)) {
+        cn <- .qm_align_feature_sample_mat(cn_total,a$feature_ids,a$sample_ids,"cn_total")
+        cn[,!tumour] <- 2
+        stopifnot(all(cn>=0))
+        dosage <- 1+sweep(cn/2-1,2,rho,"*")
+        args$size_factors <- NULL
+        offset <- attr(total,"offset")
+        offset <- matrix(offset,nrow(cn),ncol(cn),byrow=TRUE)
+        args$log_offset <- log(pmax(dosage,1e-8))+offset
+        per <- do.call(quickmaffs_de,args)
+        total$lfc_per_copy <- per$lfc_log2
+        attr(total,"per_copy") <- per
+    }
+    total
 }
-
-quickmaffs_survival <- function(
-  expr,
-  clinical,
-  time_col,
-  status_col,
-  cluster_col = NULL,
-  covariate_cols = NULL,
-  mode = "finegray",
-  ...
-) {
-  aligned <- .qm_align_matrix_and_meta(expr, clinical, "expr", "clinical")
-  py <- .qm_py()
-  expr_py <- .qm_mat_to_py_2d(aligned$mat, py$np)
-  clin_py <- .qm_df_to_py_dict(aligned$meta, py$np)
-
-  call_args <- list(
-    expr_df = expr_py,
-    clinical_df = clin_py,
-    time_col = as.character(time_col)[[1L]],
-    status_col = as.character(status_col)[[1L]],
-    mode = as.character(mode)[[1L]],
-    orientation = "features_by_samples",
-    allow_positional = TRUE,
-    feature_ids = .qm_py_str_list(aligned$feature_ids),
-    sample_ids = .qm_py_str_list(aligned$sample_ids)
-  )
-  if (!is.null(cluster_col)) {
-    call_args$cluster_col <- as.character(cluster_col)[[1L]]
-  }
-  if (!is.null(covariate_cols)) {
-    call_args$covariate_cols <- .qm_py_str_list(covariate_cols)
-  }
-  dots <- list(...)
-  if (length(dots) > 0L) {
-    call_args <- c(call_args, dots)
-  }
-
-  res_py <- do.call(py$qm$run_survival_dataframe, call_args)
-  df <- .qm_result_to_df(res_py, py$qm, feature_ids = aligned$feature_ids)
-  .qm_wrap_result(df, kind = "survival", res_py = res_py, extra = list(feature_ids = aligned$feature_ids))
-}
-
 quickmaffs_longitudinal <- function(
   obs,
   surv,
@@ -675,143 +769,43 @@ quickmaffs_longitudinal <- function(
   lme_df = 4.0,
   ...
 ) {
-  py <- .qm_py()
-  obs_py <- .qm_df_to_py_dict(obs, py$np)
-  surv_py <- .qm_df_to_py_dict(surv, py$np)
-
-  call_args <- list(
-    obs_df = obs_py,
-    surv_df = surv_py,
-    patient_col = as.character(patient_col)[[1L]],
-    obs_time_col = as.character(obs_time_col)[[1L]],
-    value_cols = .qm_py_str_list(value_cols),
-    surv_time_col = as.character(surv_time_col)[[1L]],
-    status_col = as.character(status_col)[[1L]],
-    landmark_time = as.numeric(landmark_time)[[1L]],
-    endpoint = as.character(endpoint)[[1L]],
-    lme_robust = if (is.logical(lme_robust)) isTRUE(lme_robust) else as.character(lme_robust)[[1L]],
-    lme_df = as.numeric(lme_df)[[1L]]
-  )
-  if (!is.null(cluster_col)) {
-    call_args$cluster_col <- as.character(cluster_col)[[1L]]
-  }
-  if (!is.null(covariate_cols)) {
-    call_args$covariate_cols <- .qm_py_str_list(covariate_cols)
-  }
-  dots <- list(...)
-  if (length(dots) > 0L) {
-    call_args <- c(call_args, dots)
-  }
-
-  res_py <- do.call(py$qm$run_longitudinal_dataframe, call_args)
-  df <- .qm_result_to_df(res_py, py$qm)
-  .qm_wrap_result(df, kind = "longitudinal", res_py = res_py, extra = list(feature_ids = as.character(value_cols)))
+    # Estimate trajectories using only observations available at the landmark.
+    stopifnot(!anyDuplicated(surv[[patient_col]]),lme_df>0,
+              identical(lme_robust,FALSE)||identical(lme_robust,"student_t"))
+    surv <- surv[surv[[surv_time_col]]>landmark_time,,drop=FALSE]
+    obs <- obs[obs[[obs_time_col]]<=landmark_time,,drop=FALSE]
+    patients <- split(obs,as.character(obs[[patient_col]]))
+    fit <- function(key) {
+        trajectory <- function(id) {
+            v <- patients[[as.character(id)]]
+            x <- v[[obs_time_col]]-landmark_time
+            y <- v[[key]]
+            ok <- is.finite(x)&is.finite(y)
+            if(length(unique(x[ok]))<2) return(c(NA_real_,NA_real_))
+            X <- cbind(1,x[ok])
+            y <- y[ok]
+            b <- stats::lm.fit(X,y)$coefficients
+            if (identical(lme_robust,"student_t")) for (i in seq_len(20)) {
+                r <- y-drop(X %*% b)
+                w <- (lme_df+1)/(lme_df+r^2/max(1e-12,mean(r^2)))
+                b <- stats::lm.wfit(X,y,w)$coefficients
+            }
+            b
+        }
+        mat <- vapply(as.character(surv[[patient_col]]),trajectory,numeric(2))
+        keep <- colSums(is.finite(mat))==2
+        m <- surv[keep,,drop=FALSE]
+        m$.level <- mat[1,keep]
+        slope <- matrix(mat[2,keep],1,dimnames=list(key,NULL))
+        quickmaffs_survival(slope,m,surv_time_col,status_col,cluster_col,
+                            c(".level",covariate_cols),endpoint,...)
+    }
+    fits <- lapply(value_cols,fit)
+    df <- do.call(rbind,lapply(fits,as.data.frame))
+    df$beta_slope_given_level <- df$beta
+    df$p_slope_given_level <- df$p_raw
+    .wrap(df,"landmark")
 }
-
-quickmaffs_proteomics <- function(
-  intensity,
-  design,
-  formula,
-  contrast,
-  cluster_col = NULL,
-  mnar = TRUE,
-  ...
-) {
-  aligned <- .qm_align_matrix_and_meta(intensity, design, "intensity", "design")
-  py <- .qm_py()
-  f_str <- .qm_formula_str(formula)
-  y_py <- .qm_mat_to_py_2d(aligned$mat, py$np)
-  des_py <- .qm_df_to_py_dict(aligned$meta, py$np)
-
-  dots <- list(...)
-  user_refs <- dots$reference_levels
-  dots$reference_levels <- NULL
-  ref_levels_py <- .qm_factor_reference_levels(aligned$meta, f_str, py$qm, user_ref_levels = user_refs)
-
-  call_args <- list(
-    intensity_df = y_py,
-    design_df = des_py,
-    formula = f_str,
-    contrast = .qm_py_contrast(contrast),
-    mnar = isTRUE(mnar),
-    orientation = "features_by_samples",
-    allow_positional = TRUE,
-    feature_ids = .qm_py_str_list(aligned$feature_ids),
-    sample_ids = .qm_py_str_list(aligned$sample_ids)
-  )
-  if (!is.null(ref_levels_py)) {
-    call_args$reference_levels <- ref_levels_py
-  }
-  if (!is.null(cluster_col)) {
-    call_args$cluster_col <- as.character(cluster_col)[[1L]]
-  }
-  if (length(dots) > 0L) {
-    call_args <- c(call_args, dots)
-  }
-
-  res_py <- do.call(py$qm$run_proteomics_dataframe, call_args)
-  df <- .qm_result_to_df(res_py, py$qm, feature_ids = aligned$feature_ids)
-  .qm_wrap_result(df, kind = "proteomics", res_py = res_py, extra = list(feature_ids = aligned$feature_ids))
-}
-
-quickmaffs_splicing <- function(
-  counts_k,
-  counts_n = NULL,
-  design,
-  formula,
-  contrast,
-  intron_cluster_ids = NULL,
-  donor_col = NULL,
-  method = "auto",
-  ...
-) {
-  aligned <- .qm_align_matrix_and_meta(counts_k, design, "counts_k", "design")
-  py <- .qm_py()
-  f_str <- .qm_formula_str(formula)
-  k_py <- .qm_mat_to_py_2d(aligned$mat, py$np)
-  des_py <- .qm_df_to_py_dict(aligned$meta, py$np)
-
-  n_py <- NULL
-  if (!is.null(counts_n)) {
-    n_aligned <- .qm_align_feature_sample_mat(counts_n, aligned$feature_ids, aligned$sample_ids, "counts_n")
-    n_py <- .qm_mat_to_py_2d(n_aligned, py$np)
-  }
-
-  dots <- list(...)
-  user_refs <- dots$reference_levels
-  dots$reference_levels <- NULL
-  ref_levels_py <- .qm_factor_reference_levels(aligned$meta, f_str, py$qm, user_ref_levels = user_refs)
-
-  call_args <- list(
-    counts_k = k_py,
-    counts_n = n_py,
-    design_df = des_py,
-    formula = f_str,
-    contrast = .qm_py_contrast(contrast),
-    method = as.character(method)[[1L]],
-    orientation = "features_by_samples",
-    allow_positional = TRUE,
-    feature_ids = .qm_py_str_list(aligned$feature_ids),
-    sample_ids = .qm_py_str_list(aligned$sample_ids)
-  )
-  if (!is.null(ref_levels_py)) {
-    call_args$reference_levels <- ref_levels_py
-  }
-  if (!is.null(intron_cluster_ids)) {
-    call_args$intron_cluster_ids <- .qm_to_py_vec(intron_cluster_ids, py$np)
-  }
-  if (!is.null(donor_col)) {
-    call_args$donor_col <- as.character(donor_col)[[1L]]
-  }
-  if (length(dots) > 0L) {
-    call_args <- c(call_args, dots)
-  }
-
-  res_py <- do.call(py$qm$run_splicing_counts, call_args)
-  df <- .qm_result_to_df(res_py, py$qm, feature_ids = aligned$feature_ids)
-  .qm_wrap_result(df, kind = "splicing", res_py = res_py, extra = list(feature_ids = aligned$feature_ids))
-}
-
 quickmaffs_receipt <- function(
   res,
   feature = 1L,
@@ -820,151 +814,71 @@ quickmaffs_receipt <- function(
   verify_r = FALSE,
   ...
 ) {
-  meta <- attr(res, "quickmaffs_py")
-  if (is.null(meta) || is.null(meta$res_py)) {
-    stop("`res` must be a result returned by a quickmaffs_*() helper.", call. = FALSE)
-  }
-  py <- .qm_py()
-  res_py <- meta$res_py
-  kind <- meta$kind
-  orig_fids <- meta$feature_ids
-
-  feat_idx_0 <- NULL
-  if (is.numeric(feature) && length(feature) == 1L) {
-    if (!is.finite(feature) || feature != floor(feature)) {
-      stop("Numeric `feature` must be a whole 1-based integer row index.", call. = FALSE)
+    if (!is.null(attr(res, "quickmaffs_overlap_receipt"))) {
+        return(.overlap_receipt_r(res, feature = feature, verify_r = verify_r))
     }
-    idx_1 <- as.integer(feature)
-    if (is.na(idx_1) || idx_1 < 1L || idx_1 > nrow(res)) {
-      stop(sprintf("1-based feature index %d out of range [1, %d].", idx_1, nrow(res)), call. = FALSE)
+    if (is.null(res$feature_id) && !is.null(res$p_bh)) {
+        ids <- if (is.null(res$protein_id)) rownames(res) else res$protein_id
+        res <- .wrap(data.frame(feature_id=as.character(ids),p_raw=res$p_bh,
+                                 df_eff=res$df,t_stat=res$t_stat),"protein")
     }
-    # Map row of (possibly sorted or multi-contrast) R result back to original Python index
-    if (isTRUE(meta$is_multi_contrast) && is.null(contrast_name) && "contrast" %in% names(res)) {
-      contrast_name <- as.character(res$contrast[[idx_1]])
+    if (!is.null(component) && !component %in% c("total","per_copy","slope_given_level"))
+        stop("Unknown component")
+    if (identical(component,"per_copy")) {
+        per <- attr(res,"per_copy")
+        if(is.null(per)) stop("No per-copy fit")
+        if(is.numeric(feature)) feature <- res$feature_id[feature]
+        res <- per
     }
-    if (!is.null(orig_fids) && "feature_id" %in% names(res)) {
-      fname <- as.character(res$feature_id[[idx_1]])
-      m_orig <- match(fname, orig_fids)
-      if (!is.na(m_orig)) {
-        feat_idx_0 <- as.integer(m_orig - 1L)
-      }
+    if(length(feature)!=1 || is.na(feature)) stop("Select one feature")
+    if(is.numeric(feature)) {
+        stopifnot(feature==floor(feature),feature>=1,feature<=nrow(res))
+        if(is.null(contrast_name)) contrast_name <- res$contrast[feature]
+        feature <- res$feature_id[feature]
     }
-    if (is.null(feat_idx_0)) {
-      n_orig <- if (!is.null(orig_fids)) length(orig_fids) else nrow(res)
-      if (idx_1 > n_orig) {
-        stop(sprintf("1-based feature index %d exceeds number of unique features (%d).", idx_1, n_orig), call. = FALSE)
-      }
-      feat_idx_0 <- as.integer(idx_1 - 1L)
+    meta <- attr(res,"quickmaffs_native")
+    if(is.null(meta)) stop("Missing receipt metadata")
+    if(!is.null(contrast_name) && is.null(res$contrast)) stop("No named contrasts")
+    i <- res$feature_id==feature
+    j <- meta$ids==feature
+    if (!is.null(contrast_name)) {
+        i <- i & res$contrast==contrast_name
+        j <- j & meta$contrasts==contrast_name
     }
-    feat_py <- as.integer(feat_idx_0)
-  } else if (is.character(feature) && length(feature) == 1L) {
-    if (!is.null(orig_fids)) {
-      m_orig <- match(feature, orig_fids)
-      if (is.na(m_orig)) {
-        stop(sprintf("Feature '%s' not found.", feature), call. = FALSE)
-      }
-      feat_idx_0 <- as.integer(m_orig - 1L)
+    stopifnot(sum(i)==1,sum(j)==1)
+    z <- as.double(meta$scores[j,])
+    t <- res$t_stat[i]
+    df <- res$df_eff[i]
+    p <- res$p_raw[i]
+    if(!is.finite(t) || !is.finite(p) || is.na(df) || df<=0) stop("No finite test for this row")
+    literal <- function(x) paste(utils::capture.output(dput(x,control="digits17")),collapse=" ")
+    if (length(z) && any(!is.finite(z))) stop("Non-finite cluster evidence")
+    score_stat <- if (sum(z^2)>0) sum(z)/sqrt(sum(z^2)) else 0
+    p_sign <- NULL
+    code <- c(paste("scores <-",literal(z)),paste("stat <-",literal(t)),
+              paste("df <-",literal(df)),paste("target <-",literal(p)),
+              "p <- 2*stats::pt(-abs(stat),df)",
+              "stopifnot(abs(p-target)<1e-10)",
+              paste("stopifnot(isTRUE(all.equal(sum(scores^2),",literal(sum(z^2)),")))"))
+    if(length(z)) {
+        code <- c(code, "norm <- sqrt(sum(scores^2))",
+                  "score_stat <- if (norm>0) sum(scores)/norm else 0",
+                  paste("stopifnot(abs(score_stat -",literal(score_stat),")<1e-12)"))
     }
-    feat_py <- feature
-  } else {
-    stop("`feature` must be a 1-based integer row index or a feature name string.", call. = FALSE)
-  }
-
-  dots <- list(...)
-  if (kind == "de") {
-    args <- c(list(result = res_py, feature = feat_py, counts = meta$counts_py), dots)
-    if (!is.null(contrast_name)) args$contrast_name <- as.character(contrast_name)[[1L]]
-    rec_py <- do.call(py$qm$generate_bulk_feature_receipt, args)
-  } else if (kind == "oncology") {
-    comp_use <- if (is.null(component)) "total" else as.character(component)[[1L]]
-    args <- c(
-      list(
-        result = res_py,
-        feature = feat_py,
-        counts = meta$counts_py,
-        gene_ids = .qm_py_str_list(meta$feature_ids),
-        sample_ids = .qm_py_str_list(meta$sample_ids),
-        component = comp_use
-      ),
-      dots
-    )
-    if (!is.null(meta$cn_total_py)) args$cn_total <- meta$cn_total_py
-    if (!is.null(meta$purity_py)) args$purity <- meta$purity_py
-    if (!is.null(meta$is_tumor_py)) args$is_tumor <- meta$is_tumor_py
-    rec_py <- do.call(py$qm$generate_bulk_feature_receipt, args)
-  } else if (kind == "survival") {
-    ev_check <- reticulate::py_to_r(res_py$get("donor_evidence"))
-    if (is.null(ev_check)) {
-      stop("Unclustered Cox survival results do not carry cluster-level DonorEvidence for Base-R receipts; pass `cluster_col` or use `mode = 'finegray'`.", call. = FALSE)
+    if (length(z)>1 && length(z)<=16) {
+        sums <- 0
+        for (v in z) sums <- c(sums+v,sums-v)
+        p_sign <- mean(abs(sums)>=abs(sum(z))-1e-12)
+        code <- c(code,"s <- 0","for (v in scores) s <- c(s+v,s-v)",
+                  "p_sign <- mean(abs(s)>=abs(sum(scores))-1e-12)",
+                  paste("stopifnot(p_sign ==",literal(p_sign),")"))
     }
-    args <- c(list(res = res_py, feature = feat_py), dots)
-    rec_py <- do.call(py$qm$generate_finegray_feature_receipt, args)
-  } else if (kind == "longitudinal") {
-    comp_use <- if (is.null(component)) "slope_given_level" else as.character(component)[[1L]]
-    ev_key <- paste0("donor_evidence_", comp_use)
-    if (is.null(reticulate::py_to_r(res_py$get(ev_key))) && is.null(reticulate::py_to_r(res_py$get("donor_evidence")))) {
-      stop("Unclustered longitudinal results do not carry cluster-level DonorEvidence for Base-R receipts; pass `cluster_col` for cluster-level receipts.", call. = FALSE)
-    }
-    args <- c(list(res = res_py, feature = feat_py, component = comp_use), dots)
-    rec_py <- do.call(py$qm$generate_finegray_feature_receipt, args)
-  } else if (kind == "splicing") {
-    feat_arg <- if (!is.null(feat_idx_0)) as.integer(feat_idx_0) else feat_py
-    args <- c(list(result = res_py, feature = feat_arg), dots)
-    rec_py <- do.call(py$qm$generate_splicing_feature_receipt, args)
-  } else if (kind == "proteomics") {
-    if (is.null(feat_idx_0)) {
-      stop("Could not resolve proteomics feature index.", call. = FALSE)
-    }
-    idx_0 <- as.integer(feat_idx_0)
-    # Read summary scalars directly from immutable Python result dict (immune to R row sorting/subsetting)
-    py_scalar <- function(key) {
-      as.numeric(reticulate::py_to_r(res_py[[key]][[idx_0]]))
-    }
-    args <- c(
-      list(
-        evidence = res_py[["donor_evidence"]],
-        feature = idx_0,
-        effect = py_scalar("lfc_log2"),
-        se = py_scalar("se_log2"),
-        stat = py_scalar("t_stat"),
-        df = py_scalar("df_eff"),
-        p_param = py_scalar("p_raw"),
-        q_val = py_scalar("q_fdr")
-      ),
-      dots
-    )
-    rec_py <- do.call(py$qm$generate_feature_receipt, args)
-  } else {
-    stop(sprintf("Unsupported result kind '%s' for receipt export.", kind), call. = FALSE)
-  }
-
-  ver_py <- py$qm$verify_receipt_replay(rec_py, verify_r = isTRUE(verify_r))
-  out <- list(
-    feature = as.character(reticulate::py_to_r(rec_py$feature_id)),
-    modality = as.character(reticulate::py_to_r(rec_py$modality)),
-    verification_scope = as.character(reticulate::py_to_r(rec_py$verification_scope)),
-    r_replay_mode = as.character(reticulate::py_to_r(rec_py$r_replay_mode)),
-    p_param = as.numeric(reticulate::py_to_r(rec_py$p_param)),
-    p_exact = as.numeric(reticulate::py_to_r(rec_py$p_exact)),
-    verified = isTRUE(reticulate::py_to_r(ver_py[["verified"]])),
-    markdown = as.character(reticulate::py_to_r(py$qm$format_receipt_markdown(rec_py))),
-    replay_r = as.character(reticulate::py_to_r(py$qm$render_replay_r(rec_py))),
-    replay_python = as.character(reticulate::py_to_r(py$qm$render_replay_python(rec_py))),
-    py_receipt = rec_py
-  )
-  class(out) <- "quickmaffs_receipt"
-  out
-}
-
-quickmaffs_doctor <- function() {
-  .qm_py()
-  cli <- reticulate::import("quickmaffs.cli", convert = TRUE)
-  cli$collect_doctor_report()
-}
-
-quickmaffs_verify <- function() {
-  .qm_py()
-  cli <- reticulate::import("quickmaffs.cli", convert = TRUE)
-  res <- cli$run_verify(quiet = TRUE)
-  res[[1L]]
+    code <- paste(code,collapse="\n")
+    if(verify_r) eval(parse(text=code),envir=new.env(parent=baseenv()))
+    structure(list(feature=feature,p_param=p,scores=z,verified=isTRUE(verify_r),
+                   score_stat=if(length(z)) score_stat, p_exact=p_sign,
+                   verification_scope=if(length(z)) "cluster_score_replay" else "reported_t_tail",
+                   verifies_raw_estimator=FALSE,
+                   replay_r=code,markdown=paste("##",feature,"\n\n```r\n",code,"\n```")),
+              class="quickmaffs_receipt")
 }

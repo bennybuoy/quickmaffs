@@ -1,11 +1,11 @@
-# QuickMAFFS (`v1.0.0`) - Agent & Power-User Reference
+# QuickMAFFS (`v1.1.0`) - Agent & Power-User Reference
 
 This file provides exact API contracts, parameter guards, return schemas, native build flags, and zero-SciPy verification commands for coding agents and advanced users. For the human-oriented overview and migration examples, see [`README.md`](README.md).
 
 ## 1. Environment & Runtime Guarantees
 
-- **Strict zero-SciPy core:** All `50` modules (`35` core + `15` plugins), all `12/12` Layer 1 method receipt scripts, all `4/4` examples, and `quickmaffs verify` (`18/18` gates) run under `sys.modules["scipy"] = None`. Runtime dependency is strictly `numpy >= 1.24` on Python `>= 3.10` (`h5py` optional for `.h5ad` streaming; `pandas` optional for DataFrame I/O).
-- **Seven compiled C++20/OpenMP shared libraries:** `core`, `sparse`, `splicing`, `linalg`, `exact`, `survival`, `manifold` (compiled with `-std=c++20 -Wall -Wextra -Werror`, zero BLAS/SciPy).
+- **Strict zero-SciPy core:** All modules, all `16/16` Layer 1 method receipt scripts, all `5/5` zero-SciPy Python examples (`examples/01..05_*.py`), and `quickmaffs verify` (`21/21` gates) run under `sys.modules["scipy"] = None` (plus `examples/06_native_r_zero_python.R` in zero-Python native R). Runtime dependency is strictly `numpy >= 1.24` on Python `>= 3.10` (`h5py` optional for `.h5ad` streaming; `pandas` optional for DataFrame I/O).
+- **Sixteen compiled C99/C++20/OpenMP shared libraries:** `core`, `sparse`, `splicing`, `linalg`, `exact`, `survival`, `manifold`, `overlap`, `robust_eb`, `continuous`, `glmm_eb`, `thinning`, `spatial`, `joint_multiomic`, `causal_sens`, `proof_carrier` (7 C++20 + 9 C99; compiled with `-Wall -Wextra -Werror`, zero BLAS/SciPy).
 - **Portability:** Prebuilt Linux wheels (`manylinux_2_28_x86_64`) compile with `-march=x86-64 -mtune=generic` (`GLIBC_2.23`, zero baseline non-SSE2 opcodes) with runtime AVX2/AVX-512 SIMD dispatch when available; Apple Silicon wheels (`macosx_12_0_arm64`) bundle `libomp`. Set `QUICKMAFFS_NATIVE_OPT=1` (or `make -C native NATIVE_OPT=1`) for single-machine `-march=native` builds.
 - **Thread control:** Passing `n_threads > 1` or setting `QUICKMAFFS_NUM_THREADS` overrides parent `OMP_NUM_THREADS=1` throttling inside the high-`p` C++20 Schur/Woodbury CR2 kernels.
 
@@ -15,17 +15,19 @@ This file provides exact API contracts, parameter guards, return schemas, native
 # Check native libraries and ISA dispatch
 quickmaffs doctor
 
-# Run 18/18 zero-SciPy verification gates and validate SHA-256 seal
+# Run 21/21 zero-SciPy verification gates and validate SHA-256 seal
 quickmaffs verify --out verify.json
 quickmaffs verify --check-seal verify.json
 
-# Run all 14 Layer 1 math/R parity checks (enforcing live Base R)
+# Run all 18 Layer 1 math/R parity checks (16 libs + 16 receipts + verify, enforcing live Base R)
 QUICKMAFFS_REQUIRE_R=1 python audits/verify_all_receipts.py --require-r
 
-# Run examples under strict zero-SciPy isolation
+# Run examples under strict zero-SciPy isolation (01..05 in Python, 06 in zero-Python R)
 python -c "import runpy, sys; sys.modules['scipy']=None; runpy.run_path('examples/01_bulk_and_streaming_h5ad.py', run_name='__main__')"
+python -c "import runpy, sys; sys.modules['scipy']=None; runpy.run_path('examples/05_v11_frontiers_and_proofs.py', run_name='__main__')"
+Rscript --vanilla examples/06_native_r_zero_python.R
 
-# Rebuild all 7 native C++20 libraries in-tree (GCC or CXX=clang++)
+# Rebuild all 16 native C99/C++20 libraries in-tree (GCC or CC=clang CXX=clang++)
 make -C native -j"$(nproc)"
 ```
 
@@ -82,18 +84,22 @@ make -C native -j"$(nproc)"
 
 ## 4. Receipts & Independent Verification API
 
-- **Bulk / AnnData / Cancer Mode:** `generate_bulk_feature_receipt(res, feature=..., counts=..., gene_ids=..., contrast_name=..., component="total"|"per_copy")` (note: `component="per_copy"` also requires `log_offset` or `cn_total`/`purity`/`is_tumor`)
+- **Bulk / AnnData / Cancer Mode / OrthoMulti / Confounding:** `generate_bulk_feature_receipt(res, feature=..., counts=..., gene_ids=..., contrast_name=..., component="total"|"per_copy")` (note: `component="per_copy"` also requires `log_offset` or `cn_total`/`purity`/`is_tumor`)
+- **Bridge-TMT & Crossed/Nested GLMM (`v1.1.0`):** `generate_bridge_tmt_receipt(res, feature=..., verify_r=False|True)` (replays exact 7-step Woodbury + DPC Fisher scoring from raw intensities in vanilla Base R) and `generate_glmm_receipt(res, feature=..., verify_r=False|True)` (replays exact dense GLS covariance matrix for complete random-intercept rows + MNAR DPC/Tobit audit and exact `pt`/`p_fwer` in vanilla Base R).
+- **Manifold & Single-Cell Dispersion (`v1.1.0`):** `generate_manifold_feature_receipt(res, feature=..., component="omni"|"global"|"dispersion", verify_r=False|True)` and `generate_dispersion_feature_receipt(res, feature=...)`.
 - **Streaming `.h5ad` (pseudobulk / cell-CR2):** `generate_streaming_feature_receipt(res, feature=...)`
-- **All 7 `DonorEvidence`-backed plugins** (survival, longitudinal, spatial, Perturb-seq, multiome, proteomics, splicing): `generate_feature_receipt(evidence, feature=...)` (or modality-specific wrappers `generate_*_receipt`)
+- **All `DonorEvidence`-backed plugins** (survival, longitudinal, spatial, Perturb-seq, multiome, proteomics, splicing, dispersion): `generate_feature_receipt(evidence, feature=...)` (or modality-specific wrappers `generate_*_receipt`)
 - **Formatting & live replay:** `format_receipt_markdown(rec)`, `render_replay_r(rec)`, `render_replay_python(rec)`, `verify_receipt_replay(rec, verify_r=False|True)`.
-- **Receipt scope fields:** `rec.verification_scope == "cluster_score_replay"` and `rec.verifies_raw_estimator == False`. Layer 2 scripts independently verify the exported length-`P` cluster-score vector in vanilla Base R (`Rscript --vanilla`, including exact/Monte Carlo permutation counts when applicable); raw-data estimator correctness is verified by Layer 1 (`docs/math_receipts/INDEX.md`, `audits/verify_all_receipts.py`).
+- **Receipt scope fields:** `verifies_raw_estimator=True` on `generate_bridge_tmt_receipt` and complete random-intercept `generate_glmm_receipt`; `verification_scope == "cluster_score_replay"` and `verifies_raw_estimator == False` on `FeatureMathReceipt` cluster-score receipts (where Layer 1 `audits/verify_all_receipts.py` verifies raw-estimator parity across all `16/16` Method Receipts).
 
-## 5. Thin R Helper Package (`r/`)
+## 5. Zero-Python Native R Package (`r/`)
 
-- Installable directly from GitHub via `remotes::install_github("bennybuoy/quickmaffs", subdir = "r")` (wraps the compiled Python/C++20 engine in-process via `reticulate`, requiring zero pandas in Python).
-- Exported functions: `quickmaffs_de` (accepts `matrix`/`data.frame` + `col_data`, or Bioconductor `DESeqDataSet` / `SummarizedExperiment` / `DGEList`), `quickmaffs_oncology`, `quickmaffs_survival`, `quickmaffs_longitudinal`, `quickmaffs_proteomics`, `quickmaffs_splicing`, `quickmaffs_receipt` (1-based integer index or feature name, optional `verify_r = TRUE`), `quickmaffs_doctor`, `quickmaffs_verify`, `quickmaffs_use_python`.
-- Environment override: set `QUICKMAFFS_PYTHON=/path/to/python` (or `quickmaffs_use_python(...)`) to pin an explicit Python interpreter; otherwise modern `reticulate` calls `py_require("quickmaffs")` automatically on load.
-- Local check command: `R CMD build r && _R_CHECK_FORCE_SUGGESTS_=false R CMD check --no-manual --no-examples quickmaffs_1.0.0.tar.gz`.
+- Direct C99/C++20 `.Call()` package (`27` registered `.Call()` routines, `31` exported R functions, `26/26` shared C/C++/header files mirrored byte-identically with `native/`; no `reticulate` in `Imports:`, zero Python required). Install with `R CMD INSTALL r` or `remotes::install_github("bennybuoy/quickmaffs", subdir = "r")`.
+- High-level exported functions (`12`): `quickmaffs_de` (defaults to `eb_mode = "auto"` matching Python `run_de()`, accepts `matrix`/`data.frame` + `col_data` or Bioconductor `DESeqDataSet` / `SummarizedExperiment` / `DGEList`), `quickmaffs_oncology`, `quickmaffs_survival`, `quickmaffs_longitudinal`, `quickmaffs_proteomics`, `quickmaffs_splicing`, `quickmaffs_bridge_tmt`, `quickmaffs_glmm`, `quickmaffs_receipt`, `quickmaffs_doctor`, `quickmaffs_verify`, `quickmaffs_use_python`.
+- Low-level `v1.1.0` C99 engine wrappers (`19`): `quickmaffs_robust_eb`, `quickmaffs_treat_p`, `quickmaffs_contrast_arm_leverage`, `quickmaffs_tmm_norm_factors`, `quickmaffs_mode_center_log2`, `quickmaffs_voom_weights`, `quickmaffs_continuous_wls_huber`, `quickmaffs_glmm_eb_fit`, `quickmaffs_glmm_pair_eb`, `quickmaffs_glmm_crossed_eb`, `quickmaffs_joint_rna_prot`, `quickmaffs_thin_poisson_split`, `quickmaffs_thin_gaussian_split`, `quickmaffs_thinned_bimodality_bc`, `quickmaffs_spatial_match_eval`, `quickmaffs_spatial_donor_el`, `quickmaffs_causal_sens_bounds`, `quickmaffs_causal_sens_coupled`, `quickmaffs_proof_preflight`.
+- Fourteen machine-checked Lean 4 + Mathlib4 formal theorem modules live in `formal/QuickMAFFS/Theorem1..14_*.lean` (zero `sorry`, standard axioms `[propext, Classical.choice, Quot.sound]` only); companion Part II manuscript in `paper/QuickMAFFS_v1_1_Formal_Biostatistics.pdf`.
+- See `docs/native_r_overlap.md` for exact R-vs-Python parity notes (marginal survival / fixed-`phi=0` splicing modes match Python to `<= 1.11e-15`).
+- Local check command: `R CMD build r && _R_CHECK_FORCE_SUGGESTS_=false R CMD check --no-manual quickmaffs_1.1.0.tar.gz`.
 
 ## 6. Portable Agent Skill (`skills/quickmaffs/SKILL.md`)
 

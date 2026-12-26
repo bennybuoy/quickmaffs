@@ -21,6 +21,10 @@
 #include <cstring>
 #include <limits>
 #include <vector>
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(QM_SCALAR_GRID)
+#include <immintrin.h>
+#define QM_AVX2_GRID 1
+#endif
 
 #ifdef _OPENMP
 #include <omp.h>
@@ -32,6 +36,61 @@ constexpr double INV_SQRT_2 = 0.70710678118654752440084436210485;
 constexpr double INV_SQRT_2PI = 0.39894228040143267793994605993438;
 constexpr double LOG_2PI = 1.83787706640934548356065947281124;
 constexpr double LOG_2 = 0.69314718055994530941723212145818;
+
+// Eight positive/negative slab densities share one argument. Expand at the
+// nearest multiple of 1/16, using f' = -x f/v +/- c exp(-x*x/2).
+// |dx| <= 1/32, through degree 8. Keep the original formula for tails.
+struct SlabGrid {
+    struct alignas(64) Node { double a[9][16]; };
+    Node grid[97];
+    SlabGrid() {
+        for (int i = 0; i <= 96; ++i) {
+            const double x = i / 16.;
+            auto& a = grid[i].a;
+            for (int j = 0; j < 16; ++j) {
+                const double v = 1. + (1 << (2*(j%8)));
+                const double slope = std::sqrt(1.-1./v) * (j < 8 ? 1. : -1.);
+                const double coef = INV_SQRT_2PI / std::sqrt(v);
+                a[0][j] = coef * std::exp(-.5*x*x/v) * std::erfc(-x*slope*INV_SQRT_2);
+                double u = 2.*coef*slope*INV_SQRT_2PI*std::exp(-.5*x*x), prev = 0.;
+                for (int m = 0; m < 8; ++m) {
+                    const double last = m ? a[m-1][j] : 0.;
+                    a[m+1][j] = (u - (x*a[m][j] + last)/v)/(m+1);
+                    const double next = -(x*u + prev)/(m+1);
+                    prev = u;
+                    u = next;
+                }
+            }
+        }
+    }
+#ifdef QM_AVX2_GRID
+    // Four independent columns per vector. Deliberately no FMA contraction
+    // or 512-bit instructions on the portable x86-64 build.
+    __attribute__((target("avx2")))
+    static void eval4(const Node& node, double dx, double* f) {
+        const auto h = _mm256_set1_pd(dx);
+        __m256d v[4];
+        for (int j = 0; j < 4; ++j) v[j] = _mm256_load_pd(node.a[8]+4*j);
+        for (int m = 7; m >= 0; --m)
+            for (int j = 0; j < 4; ++j)
+                v[j] = _mm256_add_pd(_mm256_mul_pd(v[j], h), _mm256_load_pd(node.a[m]+4*j));
+        for (int j = 0; j < 4; ++j) _mm256_storeu_pd(f+4*j, v[j]);
+    }
+#endif
+    inline void eval(double z, double* f) const {
+        const int i = static_cast<int>(z*16.+.5);
+        const double h = z-i/16.;
+#ifdef QM_AVX2_GRID
+        if (__builtin_cpu_supports("avx2")) return eval4(grid[i], h, f);
+#endif
+        const auto& a = grid[i].a;
+        for (int j = 0; j < 16; ++j) {
+            double y = a[8][j];
+            for (int m = 7; m >= 0; --m) y = y*h + a[m][j];
+            f[j] = y;
+        }
+    }
+};
 
 // Evaluate tail continued-fraction components for Mills ratio M(t) = Phi(-t) / phi(t)
 // at t >= 5.0:
@@ -718,6 +777,7 @@ int quickmaffs_pairwise_hodge_shifts_f64(
         slab_coef[m] = 2.0 * INV_SQRT_2PI / std::sqrt(vt[m]);
     }
 
+    static const SlabGrid grid;
     struct PairGeneCache {
         double y1, y2, S;
         double ph1, ph2;
@@ -883,7 +943,15 @@ int quickmaffs_pairwise_hodge_shifts_f64(
                         double ep[8], en[8];
                         double sum_e = e0;
                         const bool z_nonneg = (resid >= 0.0);
-                        for (int m = 0; m < 8; ++m) {
+                        if (abs_z <= 6.) {
+                            double f[16];
+                            grid.eval(abs_z, f);
+                            for (int m = 0; m < 8; ++m) {
+                                ep[m] = cur_pos[m]*f[z_nonneg ? m : m+8];
+                                en[m] = cur_neg[m]*f[z_nonneg ? m+8 : m];
+                                sum_e += ep[m]+en[m];
+                            }
+                        } else for (int m = 0; m < 8; ++m) {
                             const double base = slab_coef[m] * std::exp(neg_hz2 * inv_vt[m]);
                             const double half_erfc = 0.5 * std::erfc(abs_z * sphi_inv_sqrt2[m]);
                             const double phi_big = 1.0 - half_erfc;
@@ -2049,3 +2117,85 @@ int quickmaffs_asymmetric_ash_em_f64(
 }
 
 } // extern "C"
+
+// Stage B. Accumulate sufficient statistics during EM, materialise responsibilities
+// only for the final likelihood/curvature evaluations. Seven signed slabs.
+extern "C" int quickmaffs_stage_b(
+    int64_t n, const double* b, const double* se, const double* precision,
+    const double* variances, int iterations, double* state, double* resp
+) {
+    constexpr int k = 7, width = 1 + 2*k;
+    if (n <= 0 || !b || !se || !precision || !variances || !state ||
+        iterations < 0 || (!iterations && !resp)) return -1;
+    double scale[k], slope[k], half_inv[k];
+    for (int j = 0; j < k; ++j) {
+        const double v = 1. + variances[j];
+        scale[j] = 2. * INV_SQRT_2PI / std::sqrt(v);
+        slope[j] = std::sqrt(variances[j]/v);
+        half_inv[j] = .5/v;
+    }
+    static const SlabGrid grid;
+    bool standard = true;
+    for (int j = 0; j < k; ++j) standard &= variances[j] == (1 << (2*j));
+    double& delta = state[0];
+    double* pi = state + 1;
+    for (int it = 0; it < std::max(iterations, 1); ++it) {
+        double sums[width] = {}, info = 0, score = 0, ll = 0;
+        for (int64_t i = 0; i < n; ++i) {
+            const double z = (b[i]+delta)/se[i], zz = z*z;
+            double r[width];
+            r[0] = std::max(pi[0],1e-300)*INV_SQRT_2PI*std::exp(-.5*zz);
+            double total = r[0];
+            if (standard && std::abs(z) <= 6.) {
+                double f[16];
+                grid.eval(std::abs(z), f);
+                for (int j = 0; j < k; ++j) {
+                    r[j+1] = f[z < 0 ? j+8 : j]*std::max(pi[j+1],1e-300);
+                    r[j+1+k] = f[z < 0 ? j : j+8]*std::max(pi[j+1+k],1e-300);
+                    total += r[j+1]+r[j+1+k];
+                }
+            } else for (int j = 0; j < k; ++j) {
+                const double density = scale[j]*std::exp(-half_inv[j]*zz);
+                const double tail = .5*std::erfc(std::abs(z)*slope[j]*INV_SQRT_2);
+                r[j+1] = density*(z < 0 ? tail : 1-tail)*std::max(pi[j+1],1e-300);
+                r[j+1+k] = density*(z < 0 ? 1-tail : tail)*std::max(pi[j+1+k],1e-300);
+                total += r[j+1]+r[j+1+k];
+            }
+            double peak = 0;
+            if (total < 1e-250) {
+                r[0] = std::log(std::max(pi[0],1e-300)) - .5*(zz+LOG_2PI);
+                for (int j = 0; j < k; ++j) {
+                    double lp, ln;
+                    log_norm_cdf_pair(z*slope[j], lp, ln);
+                    const double base = std::log(scale[j])-half_inv[j]*zz;
+                    r[j+1] = std::log(std::max(pi[j+1],1e-300))+base+lp;
+                    r[j+k+1] = std::log(std::max(pi[j+k+1],1e-300))+base+ln;
+                }
+                peak = *std::max_element(r, r+width);
+                total = 0;
+                for (double& x : r) total += (x = std::exp(x-peak));
+            }
+            if (!iterations) ll += peak+std::log(total);
+            for (int j = 0; j < width; ++j) {
+                r[j] /= total;
+                sums[j] += r[j];
+                if (resp) resp[i*width+j] = r[j];
+            }
+            info += r[0]*precision[i];
+            score += r[0]*precision[i]*(b[i]+delta);
+        }
+        if (!iterations) { state[width+1] = ll; break; }
+        sums[0] = std::clamp(sums[0]/n, .05, .999);
+        double norm = sums[0], change = 0;
+        for (int j = 1; j < width; ++j) norm += (sums[j] = std::max(sums[j]/n,1e-5));
+        for (int j = 0; j < width; ++j) {
+            change = std::max(change, std::abs(pi[j]-sums[j]/norm));
+            pi[j] = sums[j]/norm;
+        }
+        if (info <= 1e-12) break;
+        const double step = std::clamp(-score/info,-1.,1.);
+        delta += step;
+        if (std::abs(step) < 1e-7 && change < 1e-4) break;
+    }
+    return 0;
+}

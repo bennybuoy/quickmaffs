@@ -1064,7 +1064,10 @@ def test_differential_dispersion(
     fit: Mapping[str, np.ndarray] | None = None,
     n_threads: int = 0,
     backend: str = "auto",
-) -> dict[str, np.ndarray]:
+    return_evidence: bool = False,
+    feature_ids: Sequence[str] | None = None,
+    donor_ids: Sequence[Any] | None = None,
+) -> dict[str, Any]:
     """Test differential biological dispersion (variance shift) between two arms.
 
     Parameters
@@ -1337,9 +1340,77 @@ def test_differential_dispersion(
         df_eff_out[neutral] = 1.0
         p_disp_out[neutral] = 1.0
 
+    def _build_dispersion_evidence(
+        orth_valid: np.ndarray | None = None,
+        t_indices: np.ndarray | None = None,
+        cl_u_arg: np.ndarray | None = None,
+        m_ref_arg: np.ndarray | None = None,
+        m_alt_arg: np.ndarray | None = None,
+        disjoint_arg: bool | None = None,
+    ):
+        from .exact_inference import DonorEvidence
+
+        fids = tuple(str(x) for x in feature_ids) if feature_ids is not None else tuple(f"F{i}" for i in range(G))
+        if cl_inv_full is None:
+            if donor_ids is not None:
+                dids = tuple(str(donor_ids[int(i)]) for i in idx_pair)
+            else:
+                dids = tuple(f"S{int(i)}" for i in idx_pair)
+            orth = np.zeros((n_pair, G), dtype=np.float64)
+            if orth_valid is not None and t_indices is not None:
+                orth[:, t_indices] = orth_valid
+            arm_lbl = np.concatenate([np.zeros(n_ref, dtype=np.uint8), np.ones(n_alt, dtype=np.uint8)])
+            return DonorEvidence(
+                donor_ids=dids,
+                orth_scores=orth,
+                feature_ids=fids,
+                n_obs=np.ones(n_pair, dtype=np.int64),
+                arm_labels=arm_lbl,
+                design_type="two_arm",
+                modality="dispersion",
+            )
+        cl_pair_e = cl_inv_full[idx_pair]
+        if cl_u_arg is None:
+            cl_u_e, cl_p_e = np.unique(cl_pair_e, return_inverse=True)
+            P_e = int(cl_u_e.size)
+            m_ref_e = np.array([float(np.sum(cl_p_e[:n_ref] == p_i)) for p_i in range(P_e)], dtype=np.float64)
+            m_alt_e = np.array([float(np.sum(cl_p_e[n_ref:] == p_i)) for p_i in range(P_e)], dtype=np.float64)
+            disj_e = not np.any((m_ref_e > 0.0) & (m_alt_e > 0.0))
+        else:
+            cl_u_e = cl_u_arg
+            P_e = int(cl_u_e.size)
+            m_ref_e = m_ref_arg
+            m_alt_e = m_alt_arg
+            disj_e = bool(disjoint_arg)
+        dids = tuple(str(donor_ids[int(c)]) if donor_ids is not None else f"D{int(c)}" for c in cl_u_e)
+        n_obs_e = (m_ref_e + m_alt_e).astype(np.int64)
+        orth = np.zeros((P_e, G), dtype=np.float64)
+        if orth_valid is not None and t_indices is not None:
+            orth[:, t_indices] = orth_valid
+        if disj_e:
+            arm_lbl = (m_alt_e > 0.0).astype(np.uint8)
+            return DonorEvidence(
+                donor_ids=dids,
+                orth_scores=orth,
+                feature_ids=fids,
+                n_obs=n_obs_e,
+                arm_labels=arm_lbl,
+                design_type="two_arm",
+                modality="dispersion",
+            )
+        return DonorEvidence(
+            donor_ids=dids,
+            orth_scores=orth,
+            feature_ids=fids,
+            n_obs=n_obs_e,
+            arm_labels=None,
+            design_type="paired",
+            modality="dispersion",
+        )
+
     if not np.any(testable):
         q_disp_out = bh_adjust(p_disp_out)
-        return {
+        empty_ret: dict[str, Any] = {
             "phi_ref": phi_ref_out,
             "phi_alt": phi_alt_out,
             "phi_pooled": phi_pool_out,
@@ -1353,6 +1424,9 @@ def test_differential_dispersion(
             "q_disp": q_disp_out,
             "testable": testable,
         }
+        if return_evidence:
+            empty_ret["donor_evidence"] = _build_dispersion_evidence()
+        return empty_ret
 
     # --- 4. Pooled common-null dispersion phi0 & exact GLM hat leverages ---
     h_w = _mallows_leverage_weights(X_use)
@@ -1407,7 +1481,7 @@ def test_differential_dispersion(
         p_disp_out[saturated] = 1.0
         if not np.any(testable):
             q_disp_out = bh_adjust(p_disp_out)
-            return {
+            sat_ret: dict[str, Any] = {
                 "phi_ref": phi_ref_out,
                 "phi_alt": phi_alt_out,
                 "phi_pooled": phi_pool_out,
@@ -1421,6 +1495,9 @@ def test_differential_dispersion(
                 "q_disp": q_disp_out,
                 "testable": testable,
             }
+            if return_evidence:
+                sat_ret["donor_evidence"] = _build_dispersion_evidence()
+            return sat_ret
 
     # Pass 2: exact pooled null dispersion phi0 + unmoderated per-arm phi_ref, phi_alt
     phi0_all = _solve_raw_dispersions(
@@ -1756,7 +1833,7 @@ def test_differential_dispersion(
 
     q_disp_out = bh_adjust(p_disp_out)
 
-    return {
+    ret: dict[str, Any] = {
         "phi_ref": phi_ref_out,
         "phi_alt": phi_alt_out,
         "phi_pooled": phi_pool_out,
@@ -1770,6 +1847,79 @@ def test_differential_dispersion(
         "q_disp": q_disp_out,
         "testable": testable,
     }
+    if return_evidence:
+        if cl_inv_full is None:
+            # Signed null-centered dispersion scores preserve full negative and positive range.
+            orth_t = np.vstack([d_ref_n.T, d_alt_n.T])
+            ret["donor_evidence"] = _build_dispersion_evidence(orth_valid=orth_t, t_indices=t_idx)
+        else:
+            orth_t = np.zeros((P, Gt), dtype=np.float64)
+            if disjoint:
+                for p_i in range(P):
+                    if m_ref_p[p_i] > 0.0:
+                        ma = cl_p_inv[:n_ref] == p_i
+                        orth_t[p_i] = np.mean(d_ref_n[:, ma], axis=1)
+                    elif m_alt_p[p_i] > 0.0:
+                        mb = cl_p_inv[n_ref:] == p_i
+                        orth_t[p_i] = np.mean(d_alt_n[:, mb], axis=1)
+            else:
+                # Uncentered within-donor arm contrast preserves the actual paired dispersion shift
+                # for exact/SPA sign-flip randomization (avoiding balanced arm-mean cancellation).
+                for p_i in range(P):
+                    ma = cl_p_inv[:n_ref] == p_i
+                    mb = cl_p_inv[n_ref:] == p_i
+                    if np.any(ma) and np.any(mb):
+                        orth_t[p_i] = np.mean(d_alt_n[:, mb], axis=1) - np.mean(d_ref_n[:, ma], axis=1)
+            ret["donor_evidence"] = _build_dispersion_evidence(
+                orth_valid=orth_t,
+                t_indices=t_idx,
+                cl_u_arg=cl_u,
+                m_ref_arg=m_ref_p,
+                m_alt_arg=m_alt_p,
+                disjoint_arg=disjoint,
+            )
+    return ret
+
+
+def generate_dispersion_feature_receipt(
+    result: Mapping[str, Any],
+    feature: int | str = 0,
+    *,
+    max_flips: int = 131072,
+    seed: int = 0,
+    alpha: float = 0.05,
+    studentized: bool | str = "auto",
+    backend: str = "auto",
+):
+    """Emit a verified Layer-2 ``FeatureMathReceipt`` with vanilla Base-R replay for differential dispersion."""
+    from .receipts import generate_feature_receipt
+
+    ev = result.get("donor_evidence") or result.get("dispersion_evidence")
+    disp = result.get("dispersion") if "dispersion" in result and isinstance(result["dispersion"], Mapping) else result
+    if ev is None:
+        raise ValueError(
+            "Missing donor_evidence; run test_differential_dispersion(..., return_evidence=True) "
+            "or run_manifold_de(..., test_dispersion=True)."
+        )
+    idx = ev.feature_index(feature)
+    t_mask = disp.get("testable")
+    n_tests = int(np.sum(np.asarray(t_mask, dtype=bool))) if t_mask is not None else len(ev.feature_ids)
+    return generate_feature_receipt(
+        ev,
+        feature=idx,
+        effect=float(disp["z_diff"][idx]),
+        se=float(disp["se_z_diff"][idx]),
+        stat=float(disp["t_stat"][idx]),
+        df=float(disp["df_eff"][idx]),
+        p_param=float(disp["p_disp"][idx]),
+        q_val=float(disp["q_disp"][idx]),
+        max_flips=max_flips,
+        seed=seed,
+        alpha=alpha,
+        n_tests=max(n_tests, 1),
+        studentized=studentized,
+        backend=backend,
+    )
 
 
 # Prevent pytest from collecting the public API function as a test case when imported.

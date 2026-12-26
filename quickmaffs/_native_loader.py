@@ -14,13 +14,184 @@ import ctypes
 import os
 from pathlib import Path
 import sys
+import warnings
 
 __all__ = [
+    "NATIVE_LIBRARY_ENV_VARS",
+    "NATIVE_LIBRARY_SPECS",
+    "REQUIRED_NATIVE_LIBRARIES",
     "find_native_library",
     "list_available_native_libraries",
     "load_native_library",
     "native_search_dirs",
 ]
+
+# Single source of truth for all 16 required QuickMAFFS C99/C++20 shared libraries:
+# (lib_name, env_var, required_exported_c_abi_symbols)
+NATIVE_LIBRARY_SPECS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
+    (
+        "libquickmaffs_core",
+        "QUICKMAFFS_CORE_SO",
+        (
+            "quickmaffs_fit_huber_nb_f64",
+            "quickmaffs_nb_huber_moments_f64",
+            "quickmaffs_hypergeom_sf_f64",
+            "quickmaffs_scale_propagated_pvalues_f64",
+            "quickmaffs_gamma_star_f64",
+            "quickmaffs_fit_tmt_cr2_f64",
+            "quickmaffs_diff_disp_solve_f64",
+            "quickmaffs_disp_q2_r2m_f64",
+            "quickmaffs_wild_cluster_boot_f64",
+        ),
+    ),
+    (
+        "libquickmaffs_splicing",
+        "QUICKMAFFS_SPLICING_SO",
+        (
+            "quickmaffs_fit_huber_bb_f64",
+            "quickmaffs_bb_huber_moments_f64",
+            "quickmaffs_bb_huber_moments_ext_f64",
+        ),
+    ),
+    (
+        "libquickmaffs_sparse",
+        "QUICKMAFFS_SPARSE_SO",
+        (
+            "quickmaffs_fit_huber_nb_csr_f64",
+            "quickmaffs_pseudobulk_csr_f64",
+            "quickmaffs_csr_irls_chunk_accum_f64",
+            "quickmaffs_csr_disp_chunk_accum_f64",
+            "quickmaffs_csr_cr2_chunk_accum_f64",
+        ),
+    ),
+    (
+        "libquickmaffs_linalg",
+        "QUICKMAFFS_LINALG_SO",
+        ("quickmaffs_huber_nnls_batch_f64",),
+    ),
+    (
+        "libquickmaffs_exact",
+        "QUICKMAFFS_EXACT_SO",
+        (
+            "quickmaffs_exact_isa_level",
+            "quickmaffs_exact_signflip_f64",
+            "quickmaffs_exact_perm_2arm_f64",
+            "quickmaffs_spa_signflip_f64",
+            "quickmaffs_gh16_mnar_eval_f64",
+        ),
+    ),
+    (
+        "libquickmaffs_survival",
+        "QUICKMAFFS_SURVIVAL_SO",
+        (
+            "quickmaffs_survival_isa_level",
+            "quickmaffs_el_spa_cr2_f64",
+            "quickmaffs_finegray_eval_single_f64",
+            "quickmaffs_finegray_frailty_batch_f64",
+            "quickmaffs_survival_stage_b_polish_f64",
+        ),
+    ),
+    (
+        "libquickmaffs_manifold",
+        "QUICKMAFFS_MANIFOLD_SO",
+        (
+            "quickmaffs_manifold_isa_level",
+            "quickmaffs_pairwise_hodge_shifts_f64",
+            "quickmaffs_accumulate_csr_strata_f64",
+            "quickmaffs_paired_schur_cr2_f64",
+            "quickmaffs_asymmetric_ash_em_f64",
+        ),
+    ),
+    (
+        "libquickmaffs_overlap",
+        "QUICKMAFFS_OVERLAP_SO",
+        (
+            "ice_glmm_c",
+            "ice_bridge_tmt_c",
+        ),
+    ),
+    (
+        "libquickmaffs_robust_eb",
+        "QUICKMAFFS_ROBUST_EB_SO",
+        (
+            "qm_fit_f_dist_robustly_c",
+            "qm_mccarthy_smyth_treat_p_batch_c",
+            "qm_contrast_arm_leverage_c",
+        ),
+    ),
+    (
+        "libquickmaffs_continuous",
+        "QUICKMAFFS_CONTINUOUS_SO",
+        (
+            "qm_tmm_norm_factors_c",
+            "qm_voom_weights_c",
+            "qm_continuous_wls_huber_batch_c",
+            "qm_continuous_cr2_huber_batch_c",
+        ),
+    ),
+    (
+        "libquickmaffs_glmm_eb",
+        "QUICKMAFFS_GLMM_EB_SO",
+        (
+            "qm_glmm_eb_reml_batch_c",
+            "qm_glmm_eb_fit_batch_c",
+            "qm_glmm_pair_eb_batch_c",
+        ),
+    ),
+    (
+        "libquickmaffs_thinning",
+        "QUICKMAFFS_THINNING_SO",
+        (
+            "qm_thinning_abi",
+            "qm_thin_csr_u64_v1",
+            "qm_thinned_bimodality_bc_v1",
+        ),
+    ),
+    (
+        "libquickmaffs_spatial",
+        "QUICKMAFFS_SPATIAL_SO",
+        (
+            "qm_spatial_plan_create_ex",
+            "qm_spatial_fit_ex",
+            "qm_spatial_donor_el_v1",
+        ),
+    ),
+    (
+        "libquickmaffs_joint_multiomic",
+        "QUICKMAFFS_JOINT_MULTIOMIC_SO",
+        (
+            "qm_glmm_crossed_eb_c",
+            "qm_joint_rna_prot_c",
+            "qm_composition_decompose_c",
+        ),
+    ),
+    (
+        "libquickmaffs_causal_sens",
+        "QUICKMAFFS_CAUSAL_SENS_SO",
+        (
+            "qm_sensitivity_bounds_c",
+            "qm_sensitivity_ex_c",
+            "qm_causal_sens_coupled_c",
+        ),
+    ),
+    (
+        "libquickmaffs_proof_carrier",
+        "QUICKMAFFS_PROOF_CARRIER_SO",
+        (
+            "qm_regime_fingerprint_c",
+            "qm_fit_certified_c",
+            "qm_verify_proof_c",
+        ),
+    ),
+)
+
+NATIVE_LIBRARY_ENV_VARS: dict[str, str] = {
+    name: env_var for name, env_var, _ in NATIVE_LIBRARY_SPECS
+}
+
+REQUIRED_NATIVE_LIBRARIES: tuple[str, ...] = tuple(
+    name[3:] if name.startswith("lib") else name for name, _, _ in NATIVE_LIBRARY_SPECS
+)
 
 _KNOWN_EXTENSIONS: tuple[str, ...] = (".so", ".dylib", ".dll")
 
@@ -93,14 +264,58 @@ def native_search_dirs() -> list[Path]:
     return dirs
 
 
-def _try_load_library(path: Path, required_symbol: str | None = None) -> ctypes.CDLL | None:
+_WARNED_LOAD_FAILURES: set[tuple[str, str, str]] = set()
+_WIN_DLL_DIR_HANDLES: dict[Path, object] = {}
+
+
+def _register_windows_dll_dir(directory: Path) -> None:
+    """Register a directory with Windows DLL search order so bundled runtime DLLs resolve."""
+    if sys.platform != "win32" or not hasattr(os, "add_dll_directory"):
+        return
+    try:
+        if not directory.is_dir():
+            return
+        resolved = directory.resolve()
+        if resolved not in _WIN_DLL_DIR_HANDLES:
+            _WIN_DLL_DIR_HANDLES[resolved] = os.add_dll_directory(str(resolved))
+    except OSError:
+        pass
+
+
+def _try_load_library_detail(
+    path: Path, required_symbol: str | None = None
+) -> tuple[ctypes.CDLL | None, str | None]:
+    _register_windows_dll_dir(path.parent)
     try:
         lib = ctypes.CDLL(str(path))
-    except OSError:
-        return None
+    except OSError as exc:
+        return None, str(exc)
     if required_symbol is not None and not hasattr(lib, required_symbol):
-        return None
+        return None, f"missing required symbol {required_symbol!r}"
+    return lib, None
+
+
+def _try_load_library(path: Path, required_symbol: str | None = None) -> ctypes.CDLL | None:
+    lib, _ = _try_load_library_detail(path, required_symbol=required_symbol)
     return lib
+
+
+def _warn_load_failures(lib_name: str, failures: list[tuple[Path, str]]) -> None:
+    if not failures:
+        return
+    path, err = failures[0]
+    key = (str(lib_name), str(path), err)
+    if key in _WARNED_LOAD_FAILURES:
+        return
+    _WARNED_LOAD_FAILURES.add(key)
+    extra = f" (and {len(failures) - 1} other candidate(s))" if len(failures) > 1 else ""
+    warnings.warn(
+        f"QuickMAFFS failed to load native library {lib_name!r} from {path}{extra}: {err}. "
+        "Falling back to slower pure-Python execution where available; "
+        "run 'quickmaffs doctor' or check LD_LIBRARY_PATH / libstdc++.",
+        RuntimeWarning,
+        stacklevel=3,
+    )
 
 
 def _iter_candidate_paths(lib_name: str, *, env_var: str | None = None) -> list[Path]:
@@ -158,11 +373,17 @@ def find_native_library(
         Resolved path to the first matching shared library, or ``None`` if not found.
     """
     must_load = bool(verify_load) or required_symbol is not None
+    failures: list[tuple[Path, str]] = []
     for resolved in _iter_candidate_paths(lib_name, env_var=env_var):
+        _register_windows_dll_dir(resolved.parent)
         if not must_load:
             return resolved
-        if _try_load_library(resolved, required_symbol=required_symbol) is not None:
+        lib, err = _try_load_library_detail(resolved, required_symbol=required_symbol)
+        if lib is not None:
             return resolved
+        if err is not None:
+            failures.append((resolved, err))
+    _warn_load_failures(lib_name, failures)
     return None
 
 
@@ -175,12 +396,18 @@ def load_native_library(
     """Find and load the first working QuickMAFFS shared library via ``ctypes.CDLL``.
 
     Unloadable overrides (e.g. wrong architecture or corrupt stub) are skipped
-    so later search directories remain reachable.
+    so later search directories remain reachable. Emits a one-time
+    ``RuntimeWarning`` if candidate binary files were found on disk yet every
+    candidate failed to load.
     """
+    failures: list[tuple[Path, str]] = []
     for resolved in _iter_candidate_paths(lib_name, env_var=env_var):
-        lib = _try_load_library(resolved, required_symbol=required_symbol)
+        lib, err = _try_load_library_detail(resolved, required_symbol=required_symbol)
         if lib is not None:
             return lib
+        if err is not None:
+            failures.append((resolved, err))
+    _warn_load_failures(lib_name, failures)
     return None
 
 
@@ -199,3 +426,8 @@ def list_available_native_libraries() -> dict[str, Path]:
             if logical.startswith("quickmaffs_") and logical not in found:
                 found[logical] = entry.resolve()
     return found
+
+
+if sys.platform == "win32":
+    for _d in native_search_dirs():
+        _register_windows_dll_dir(_d)

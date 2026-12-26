@@ -124,6 +124,7 @@ def fit_reduced_panel(y, x, offset, groups, clusters, use_weights, fit):
             for key in ('sample_weights', 'mu', 'phi_mat'):
                 result[key] = result[key][..., expand]
             result['_copy_keep'] = keep.copy()
+            result['_copy_expand'] = expand.copy()
             return result
         weights = fit(all_samples if keep is None else keep, weight_pilot=True)
         if expand is not None:

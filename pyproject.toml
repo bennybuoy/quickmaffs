@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "quickmaffs"
-version = "1.0.0"
+version = "1.1.0"
 description = "QuickMAFFS (Multi-modal Audited Fast Finite-Sample Statistics): zero-SciPy Python and C++20 statistical inference engine for cluster-robust multi-modal genomics, continuous manifold single-cell DE, survival, proteomics, splicing, and out-of-core atlases"
 readme = "README.md"
 requires-python = ">=3.10"

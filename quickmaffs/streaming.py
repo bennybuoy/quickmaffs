@@ -4155,7 +4155,7 @@ def run_streaming_pseudobulk_cr2(
     mu_scale_shift: float = 0.0,
     lfc_threshold: float = 0.0,
     use_sample_weights: bool = True,
-    eb_mode: str = "upward_safe",
+    eb_mode: str = "auto",
     eb_small_n_threshold: float = 30.0,
     allow_underdispersion: bool = False,
     max_iter: int = 50,
@@ -4603,7 +4603,7 @@ def run_streaming_pseudobulk_cr2(
         pkw.setdefault("c_huber", c_huber)
         pkw.setdefault("gamma_scale", gamma_scale)
         pkw.setdefault("norm_method", norm_method)
-        pkw.setdefault("eb_mode", "upward_safe" if eb_mode == "matrix_eb" else eb_mode)
+        pkw.setdefault("eb_mode", "upward_safe" if eb_mode in ("matrix_eb", "auto") else eb_mode)
         pkw.setdefault("eb_small_n_threshold", eb_small_n_threshold)
         pkw.setdefault("allow_underdispersion", allow_underdispersion)
         pkw.setdefault("n_threads", n_threads)
@@ -4757,6 +4757,7 @@ def run_streaming_pseudobulk_cr2(
         X_max_ev = None if has_pca_aug else X_max_unit
         fit_ev = fit_pb_raw
 
+    c_huber_eff_pb = float(fit_ev.get("c_huber_effective", c_huber))
     evidence_cr2, prec_soa, e_cr2_soa = _build_pseudobulk_donor_evidence(
         Y_ev,
         X_ev,
@@ -4768,7 +4769,7 @@ def run_streaming_pseudobulk_cr2(
         n_obs_donor,
         clusters_pb=clusters_ev,
         groups_pb=groups_ev,
-        c_huber=c_huber,
+        c_huber=c_huber_eff_pb,
         use_native=use_native_moments,
     )
 
@@ -4823,7 +4824,7 @@ def run_streaming_pseudobulk_cr2(
                         n_obs_donor,
                         clusters_pb=[clusters_ev[int(idx)] for idx in k2],
                         groups_pb=ge_ev_inv[k2],
-                        c_huber=c_huber,
+                        c_huber=c_huber_eff_pb,
                         use_native=use_native_moments,
                     )
                     orth_mut[:, gi] = ev1_cp.orth_scores[:, 0]
@@ -4934,7 +4935,7 @@ def run_streaming_pseudobulk_cr2(
                     Y_don_pb[gi, p_i] = float(np.sum(Y_ev[gi, k2][pm_k]))
                     E_don_pb[gi, p_i] = float(np.sum(e_g_k[pm_k]))
         null_soa_pb = _arm_blind_two_arm_null_scores(
-            Y_don_pb, E_don_pb, testable, c_huber, use_native=use_native_moments
+            Y_don_pb, E_don_pb, testable, c_huber_eff_pb, use_native=use_native_moments
         )
         evidence = DonorEvidence(
             donor_ids=donor_labels,

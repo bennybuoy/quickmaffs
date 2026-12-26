@@ -817,6 +817,7 @@ def test_setup_py_dynamic_target_discovery(tmp_path: Path):
         "quickmaffs_linalg.cpp",
         "quickmaffs_exact.cpp",
         "quickmaffs_survival.cpp",
+        "quickmaffs_continuous.c",
     ):
         (fake_native / name).write_text("// stub\n", encoding="utf-8")
 
@@ -830,8 +831,9 @@ def test_setup_py_dynamic_target_discovery(tmp_path: Path):
         "ext = '.dylib' if sys.platform == 'darwin' else ('.dll' if sys.platform == 'win32' else '.so')\n"
         "pref = '' if sys.platform == 'win32' else 'lib'\n"
         "assert f'{pref}quickmaffs_survival{ext}' in lib_names, lib_names\n"
+        "assert f'{pref}quickmaffs_continuous{ext}' in lib_names, lib_names\n"
         "assert f'{pref}quickmaffs_core{ext}' in lib_names, lib_names\n"
-        "assert len(lib_names) == 6, lib_names\n"
+        "assert len(lib_names) == 7, lib_names\n"
         "assert mod.BinaryDistribution().has_ext_modules() is True\n"
     )
     proc = subprocess.run(
@@ -889,10 +891,15 @@ def test_build_platform_tagged_wheel_bundles_native_libs(tmp_path: Path):
         # Platform-tagged (not pure-Python -any.whl)
         assert not whl.name.endswith("-any.whl"), f"Wheel must be platform-tagged, got {whl.name}"
 
-        expected_cpp_stems = sorted(p.stem for p in (REPO_ROOT / "native").glob("quickmaffs_*.cpp"))
+        expected_native_stems = sorted(
+            p.stem
+            for pat in ("quickmaffs_*.cpp", "quickmaffs_*.c")
+            for p in (REPO_ROOT / "native").glob(pat)
+        )
+        assert len(expected_native_stems) == 16, expected_native_stems
         expected_ext = ".dylib" if sys.platform == "darwin" else (".dll" if sys.platform == "win32" else ".so")
         prefix = "" if sys.platform == "win32" else "lib"
-        expected_bundled = {f"quickmaffs/_native/{prefix}{stem}{expected_ext}" for stem in expected_cpp_stems}
+        expected_bundled = {f"quickmaffs/_native/{prefix}{stem}{expected_ext}" for stem in expected_native_stems}
 
         with zipfile.ZipFile(whl, "r") as zf:
             names = set(zf.namelist())
@@ -1114,11 +1121,26 @@ def test_codex_qa_regression_edge_cases(tmp_path: Path, monkeypatch: pytest.Monk
     )
     assert len(res_ov["p_spatial"]) == 4
 
-    # 7. Unloadable stub in QUICKMAFFS_NATIVE_DIR does not mask working libquickmaffs_core
+    # 7. Unloadable stub in QUICKMAFFS_NATIVE_DIR does not mask working libquickmaffs_core (no warning)
+    import warnings
     bad_dir = tmp_path / "bad_native"
     bad_dir.mkdir()
     (bad_dir / "libquickmaffs_core.so").write_bytes(b"not-an-elf-binary")
     monkeypatch.setenv("QUICKMAFFS_NATIVE_DIR", str(bad_dir))
-    assert find_native_library("quickmaffs_core", verify_load=True) != (bad_dir / "libquickmaffs_core.so").resolve()
-    lib_ok = load_native_library("quickmaffs_core")
+    with warnings.catch_warnings(record=True) as caught_ok:
+        warnings.simplefilter("always")
+        assert find_native_library("quickmaffs_core", verify_load=True) != (bad_dir / "libquickmaffs_core.so").resolve()
+        lib_ok = load_native_library("quickmaffs_core")
     assert lib_ok is not None and hasattr(lib_ok, "quickmaffs_fit_huber_nb_f64")
+    assert not [w for w in caught_ok if issubclass(w.category, RuntimeWarning)]
+
+    # 8. Unloadable native binary with NO working fallback emits a one-time RuntimeWarning
+    (bad_dir / "libquickmaffs_broken_probe.so").write_bytes(b"not-an-elf-binary")
+    with warnings.catch_warnings(record=True) as caught_fail:
+        warnings.simplefilter("always")
+        assert load_native_library("quickmaffs_broken_probe") is None
+        assert load_native_library("quickmaffs_broken_probe") is None  # deduplicated
+    rt_warns = [w for w in caught_fail if issubclass(w.category, RuntimeWarning)]
+    assert len(rt_warns) == 1
+    assert "quickmaffs_broken_probe" in str(rt_warns[0].message)
+    assert "quickmaffs doctor" in str(rt_warns[0].message)

@@ -3321,3 +3321,60 @@ def cauchy_shrink_native(
         "lfsosr": out_lfsosr.reshape(shape),
         "s_value": out_sv.reshape(shape),
     }
+
+
+class _ManifoldAtom(ctypes.Structure):
+    _fields_ = [(k, ctypes.c_size_t) for k in ("g", "n", "p", "arms")] + [
+        (k, ctypes.c_void_p) for k in ("counts", "design", "offset", "contrast", "groups",
+                                       "beta", "stats", "phi", "testable")]
+
+
+def _manifold_nb_batch(jobs):
+    """Fit independent active-donor panels, with the same arm inference as the scalar GLM."""
+    from .huber_nb import _resolve_groups_arg, _detach_large_origin, fit_huber_nb_glm
+
+    first = jobs[0]
+    if (len(jobs) == 1 or first["backend"] == "python"
+            or not has_core_symbol("quickmaffs_manifold_nb_batch")
+            or any(_detach_large_origin(j["X"]) is not None for j in jobs)):
+        return [fit_huber_nb_glm(**j) for j in jobs]
+    buffers = []
+    atoms = (_ManifoldAtom * len(jobs))()
+    for i, job in enumerate(jobs):
+        y, x, off, c = (_as_aligned_f64(job[k])
+                        for k in ("counts", "X", "log_offset", "contrast"))
+        g, n = y.shape
+        p = x.shape[1]
+        if x.shape != (n, p) or c.shape != (p,) or off.shape != (n,):
+            raise ValueError("Mismatched donor panel")
+        labels, _, _ = _resolve_groups_arg(None, x, c[None], job["c_huber"])
+        groups = np.zeros(n, np.int32) if labels is None else np.unique(labels, return_inverse=True)[1].astype(np.int32)
+        arms = int(groups.max()) + 1
+        arrays = (y, x, off, c, groups, np.empty((g, p)), np.empty((6, g)),
+                  np.empty((g, arms)), np.empty(g, np.uint8))
+        buffers.append(arrays)
+        pointers = [a.ctypes.data for a in arrays]
+        if labels is None:
+            pointers[4] = None  # preserve the pooled small-arm prior
+        atoms[i] = _ManifoldAtom(g, n, p, arms, *pointers)
+    fn = _load_lib().quickmaffs_manifold_nb_batch
+    fn.argtypes = [ctypes.POINTER(_ManifoldAtom), ctypes.c_int, ctypes.c_double, ctypes.c_int, ctypes.c_int]
+    if fn(atoms, len(jobs), first["c_huber"], int(first["use_sample_weights"]), first["n_threads"]):
+        raise RuntimeError("Batched manifold NB fit failed")
+    results = []
+    for _, x, off, _, groups, beta, stats, phi, test in buffers:
+        results.append(dict(lfc_log2=stats[0], se_log2=stats[1], t_stat=stats[3],
+                            df_eff=stats[4], p_raw=stats[5], testable=test.astype(bool),
+                            mu=np.exp(np.clip(off + beta @ x.T, -20., 40.)), phi_mat=phi[:, groups]))
+    return results
+
+
+def betainc_native(a, b, x, n_threads):
+    _validate_fit_params(n_threads=n_threads)
+    args = [_as_aligned_f64(v.ravel()) for v in np.broadcast_arrays(a, b, x)]
+    out = np.empty_like(args[0])
+    fn = _load_lib().quickmaffs_betainc_f64
+    fn.argtypes = [ctypes.c_int64, *([ctypes.c_void_p] * 4), ctypes.c_int]
+    if out.size and fn(out.size, *(v.ctypes.data for v in args), out.ctypes.data, n_threads):
+        raise RuntimeError("Incomplete beta kernel failed")
+    return out.reshape(np.broadcast_shapes(a.shape, b.shape, x.shape))

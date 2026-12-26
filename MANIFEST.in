@@ -1,14 +1,24 @@
 include README.md
+include CHANGELOG.md
 include AGENTS.md
 include LICENSE
 include CITATION.cff
+include .zenodo.json
 include pyproject.toml
 include setup.py
 include native/Makefile
 include native/*.cpp
+include native/*.h
+include native/*.c
 include native/*.hpp
 recursive-include quickmaffs *.py
 recursive-include audits *.py
-recursive-include examples *.py
+recursive-include examples *.py *.R
 recursive-include docs *.md
+include formal/QuickMAFFS.lean
+include formal/lakefile.toml
+include formal/lake-manifest.json
+include formal/lean-toolchain
+recursive-include formal/QuickMAFFS *.lean
+prune formal/.lake
 global-exclude __pycache__ *.py[cod] *.so *.dylib *.dll *.tmp

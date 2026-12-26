@@ -545,6 +545,7 @@ def betainc_reg(
     a: np.ndarray | float,
     b: np.ndarray | float,
     x: np.ndarray | float,
+    *, n_threads: int = 0, use_native: bool = True,
 ) -> np.ndarray | float:
     """Regularized incomplete beta function ``I_x(a, b)`` (zero SciPy)."""
     def _one(av: float, bv: float, xv: float) -> float:
@@ -576,6 +577,9 @@ def betainc_reg(
     a_arr = np.asarray(a, dtype=np.float64)
     b_arr = np.asarray(b, dtype=np.float64)
     x_arr = np.asarray(x, dtype=np.float64)
+    if use_native and has_core_symbol("quickmaffs_betainc_f64"):
+        from .native_backend import betainc_native
+        return betainc_native(a_arr, b_arr, x_arr, n_threads)
     shape = np.broadcast_shapes(a_arr.shape, b_arr.shape, x_arr.shape)
     af = np.broadcast_to(a_arr, shape).ravel()
     bf = np.broadcast_to(b_arr, shape).ravel()

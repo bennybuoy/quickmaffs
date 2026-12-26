@@ -2,27 +2,33 @@ cff-version: 1.2.0
 message: "If you use QuickMAFFS in your research, please cite it using these metadata."
 type: software
 title: "QuickMAFFS: Multi-modal Audited Fast Finite-Sample Statistics"
-version: "1.0.0"
-doi: "10.5281/zenodo.25255461"
-date-released: "2026-12-19"
+version: "1.1.0"
+doi: "10.5281/zenodo.25255460"
+date-released: "2026-12-25"
 license: MIT
 repository-code: "https://github.com/bennybuoy/quickmaffs"
 authors:
   - family-names: "Kamholtz"
     given-names: "Ben"
+    affiliation: "Independent Researcher (Whetstone, Newcastle, NSW, Australia)"
+    orcid: "https://orcid.org/0009-0002-7144-2239"
 abstract: >-
-  QuickMAFFS (Multi-modal Audited Fast Finite-Sample Statistics; formerly
-  codenamed scalenb during internal engine development) is a zero-SciPy Python
-  and C++20 statistical inference engine for high-dimensional biomedical data
-  across bulk RNA-seq and tumour-normal oncology (Cancer Mode), streaming
-  continuous-manifold and out-of-core single-cell atlases, sub-cellular spatial
-  transcriptomics, alternative RNA splicing, CRISPR Perturb-seq, single-cell
-  multiome cis-regulatory linkage, mass-spec proteomics, and competing-risks or
-  longitudinal clinical survival cohorts. It supports biological replicate clustering (CR2)
-  via exact Bell-McCaffrey variance estimation, Safe Two-Stage Pairwise-Hodge compositional alignment and zero-SciPy asymmetric ASH shrinkage,
-  exact combinatorial and saddlepoint small-cluster inference, scale-robustness
-  bounds, composition deconvolution, and reproducible standalone Layer 2
-  cluster-score replay scripts in Python and Base R.
+  QuickMAFFS (Multi-modal Audited Fast Finite-Sample Statistics) is a zero-SciPy
+  Python and C99/C++20 statistical inference engine (16 compiled native libraries)
+  paired with a zero-Python native R package (r/, 27 registered .Call routines,
+  31 exported functions) and 14 machine-checked Lean 4 + Mathlib4 formal theorem
+  modules (zero sorry, standard axioms only). It supports biological replicate clustering (CR2)
+  via exact Bell-McCaffrey variance estimation across small-n and clustered bulk
+  RNA-seq (including geometric voom WLS, adaptive Huber-M, exact McCarthy-Smyth
+  TREAT, and Phipson-Smyth robust empirical Bayes), tumour-normal oncology (Cancer
+  Mode), few-cluster repeated-measures GLMM-EB, streaming continuous-manifold and
+  out-of-core single-cell atlases, post-selection count thinning with Besag-Clifford
+  sequential Monte Carlo, donor-nested spatial transcriptomics with Adjusted
+  Empirical Likelihood, alternative RNA splicing, CRISPR Perturb-seq, single-cell
+  multiome cis-regulatory linkage, joint RNA and MNAR proteomics with calibration
+  uncertainty propagation, competing-risks and longitudinal clinical survival,
+  genome-wide coupled-prior causal sensitivity bounds, and standalone reproducible
+  vanilla Base-R and C99 verification receipts.
 keywords:
   - bioinformatics
   - differential-expression

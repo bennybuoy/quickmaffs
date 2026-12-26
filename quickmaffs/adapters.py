@@ -24,8 +24,11 @@ import numpy as np
 
 from ._identifiers import factor_ids, id_key, identifier_values
 from .formula import (
+    _coerce_pandas_extension_1d,
+    _duplicate_column_names,
     _extract_aligned_metadata_column,
     _result_to_columns_dict,
+    _snap_block_constant_noise,
     design_from_formula,
     from_dataframe,
     parse_formula,
@@ -33,7 +36,10 @@ from .formula import (
 from .pipeline import run_de
 from .plugins.singlecell import _SimpleCSC, _SimpleCSR
 
+from .glmm_bridge import run_bridge_tmt_proteomics, run_glmm_dataframe
+
 __all__ = [
+    "run_bridge_tmt_proteomics", "run_glmm_dataframe",
     "extract_anndata",
     "extract_mudata",
     "extract_spatialdata",
@@ -242,7 +248,7 @@ def _preserve_1d_table_col(raw_v: Any) -> np.ndarray:
     if isinstance(raw_v, (np.ma.MaskedArray, np.ndarray)):
         return raw_v
     if hasattr(raw_v, "to_numpy"):
-        return np.asarray(raw_v.to_numpy())
+        return _coerce_pandas_extension_1d(raw_v)
     vals = list(raw_v)
     if not vals:
         return np.empty(0, dtype=object)
@@ -312,15 +318,32 @@ def _extract_table_columns(
     # Duck-typed DataFrame (pandas, polars, etc.)
     if hasattr(table, "columns") and hasattr(table, "__getitem__"):
         avail = [str(c) for c in table.columns]
+        avail_set = set(avail)
+        dup_cols = _duplicate_column_names(table)
         if hasattr(table, "__len__") and len(table) != expected_len:
             raise ValueError(
                 f"{table_name} length ({len(table)}) does not match expected length {expected_len}."
             )
-        selected = avail if cols is None else [str(c) for c in cols]
+        if cols is None:
+            # Skip unreferenced duplicated columns rather than failing on 2-D sub-DataFrames;
+            # any explicitly referenced duplicate column raises a clear ValueError below.
+            selected: list[str] = []
+            seen_sel: set[str] = set()
+            for c in avail:
+                if c not in dup_cols and c not in seen_sel:
+                    selected.append(c)
+                    seen_sel.add(c)
+        else:
+            selected = [str(c) for c in cols]
         out = {}
         for k in selected:
-            if k not in avail:
+            if k not in avail_set:
                 raise KeyError(f"Column {k!r} not found in {table_name} (available: {avail!r}).")
+            if k in dup_cols:
+                raise ValueError(
+                    f"{table_name} contains duplicate column name {k!r}; "
+                    f"disambiguate or drop duplicate columns."
+                )
             col_obj = table[k]
             arr = _preserve_1d_table_col(col_obj)
             if arr.ndim != 1 or arr.shape[0] != expected_len:
@@ -1129,6 +1152,8 @@ def run_de_anndata(
     reference_levels: Mapping[str, Any] | None = None,
     clusters: str | Sequence[Any] | np.ndarray | None = None,
     singlecell_mode: str = "auto",
+    fdr_method: str = "bh",
+    ortho_multi: str = "auto",
     **kwargs: Any,
 ) -> dict[str, Any]:
     """Run differential expression directly on an AnnData (or duck-typed) object.
@@ -1138,13 +1163,31 @@ def run_de_anndata(
     delegate to ``quickmaffs.plugins.singlecell.fit_singlecell_cr2`` directly on CSR
     buffers without ever densifying the count matrix.
     """
-    ex = extract_anndata(adata, layer=layer, obs_cols=None, spatial_key=None)
+    spec = parse_formula(formula)
+    needed_obs_cols: list[str] = list(spec.variables)
+    if spec.cluster_var is not None and spec.cluster_var not in needed_obs_cols:
+        needed_obs_cols.append(spec.cluster_var)
+    if isinstance(clusters, str) and clusters not in needed_obs_cols:
+        needed_obs_cols.append(clusters)
+
+    ex = extract_anndata(adata, layer=layer, obs_cols=needed_obs_cols, spatial_key=None)
+    cl_arr: np.ndarray | None
+    if isinstance(clusters, str):
+        if clusters not in ex["obs"]:
+            raise KeyError(f"Cluster column {clusters!r} not found in adata.obs.")
+        cl_arr = ex["obs"][clusters]
+    elif clusters is not None:
+        cl_arr = clusters if isinstance(clusters, np.ndarray) else list(clusters)
+    else:
+        cl_arr = None
+
     des = design_from_formula(
         formula,
         adata.obs,
         contrast=contrast,
         contrasts=contrasts,
         reference_levels=reference_levels,
+        _snap_clusters=cl_arr,
     )
     X = des["X"]
     c_vec = des["contrast_vector"]
@@ -1155,18 +1198,20 @@ def run_de_anndata(
             "or weight dict) or `contrasts={name: spec, ...}`."
         )
 
-    cl_arr: np.ndarray | None
-    if isinstance(clusters, str):
-        if clusters not in ex["obs"]:
-            raise KeyError(f"Cluster column {clusters!r} not found in adata.obs.")
-        cl_arr = ex["obs"][clusters]
-    elif clusters is not None:
-        cl_arr = clusters if isinstance(clusters, np.ndarray) else list(clusters)
-    else:
+    if cl_arr is None:
         cl_arr = des["clusters"]
 
     counts = ex["counts"]
     sc_mode_l = str(singlecell_mode).strip().lower()
+    if not isinstance(fdr_method, str) or fdr_method not in ("bh", "ihw", "np_lfdr"):
+        raise ValueError(f"fdr_method must be 'bh', 'ihw', or 'np_lfdr', got {fdr_method!r}.")
+    if not isinstance(ortho_multi, str) or ortho_multi not in ("off", "auto", "on"):
+        raise ValueError(f"ortho_multi must be 'off', 'auto', or 'on', got {ortho_multi!r}.")
+    if fdr_method == "ihw" and ortho_multi == "on":
+        raise ValueError(
+            "ortho_multi='on' cannot be combined with fdr_method='ihw'; "
+            "use fdr_method='np_lfdr' or fdr_method='bh'."
+        )
     if c_map is not None:
         if sc_mode_l == "manifold" or ex["is_sparse"]:
             raise ValueError(
@@ -1180,9 +1225,16 @@ def run_de_anndata(
             contrasts=c_map,
             clusters=cl_arr,
             col_names=des["column_names"],
+            fdr_method=fdr_method,
+            ortho_multi=ortho_multi,
             **kwargs,
         )
     elif sc_mode_l == "manifold":
+        if fdr_method == "np_lfdr" or ortho_multi == "on":
+            raise ValueError(
+                "fdr_method='np_lfdr' / ortho_multi='on' in run_de_anndata is currently supported "
+                "for dense bulk/pseudobulk count matrices, not singlecell_mode='manifold'."
+            )
         from .plugins.manifold import run_manifold_de
 
         if cl_arr is None:
@@ -1206,6 +1258,11 @@ def run_de_anndata(
                     call_kw["embedding"] = np.asarray(adata.obsm[b_key], dtype=np.float64)
             res = run_manifold_de(layer_mat, X, c_vec, cl_arr, **call_kw)
     elif ex["is_sparse"]:
+        if fdr_method == "np_lfdr" or ortho_multi == "on":
+            raise ValueError(
+                "fdr_method='np_lfdr' / ortho_multi='on' in run_de_anndata is currently supported "
+                "for dense bulk/pseudobulk count matrices, not sparse single-cell CSR matrices."
+            )
         from .plugins.singlecell import fit_singlecell_cr2
 
         n_obs = ex["shape"][1]
@@ -1231,6 +1288,8 @@ def run_de_anndata(
             c_vec,
             clusters=cl_arr,
             col_names=des["column_names"],
+            fdr_method=fdr_method,
+            ortho_multi=ortho_multi,
             **kwargs,
         )
 
@@ -1370,6 +1429,8 @@ def run_de_dataframe(
     clusters: str | Sequence[Any] | np.ndarray | None = None,
     feature_ids: Sequence[Any] | None = None,
     sample_ids: Sequence[Any] | None = None,
+    fdr_method: str = "bh",
+    ortho_multi: str = "auto",
     **kwargs: Any,
 ) -> dict[str, Any]:
     """1-line bulk RNA-seq differential expression from a `(G, N)` counts table and metadata.
@@ -1415,22 +1476,8 @@ def run_de_dataframe(
             raise ValueError(f"`sample_ids` length ({len(s_lbl)}) must match N={N_raw}.")
         counts_input = _LabeledArrayTable(arr_raw, index=f_lbl, columns=s_lbl)
 
-    inp = from_dataframe(
-        counts_input,
-        metadata,
-        formula,
-        contrast=contrast,
-        contrasts=contrasts,
-        reference_levels=reference_levels,
-    )
-    if inp["contrast"] is None and inp["contrasts"] is None:
-        raise ValueError(
-            "A contrast must be specified via `contrast=...` (column name, tuple (var, case, ref), "
-            "or weight dict) or `contrasts={name: spec, ...}`."
-        )
-
     spec = parse_formula(formula)
-    cl_arr: np.ndarray | None
+    cl_pre: np.ndarray | None = None
     if cluster_col is not None or isinstance(clusters, str):
         cl_name = str(cluster_col if cluster_col is not None else clusters)
         if spec.cluster_var is not None and spec.cluster_var != cl_name:
@@ -1438,14 +1485,39 @@ def run_de_dataframe(
                 f"Conflicting cluster specification: formula has `(1 | {spec.cluster_var})` "
                 f"while argument requested {cl_name!r}."
             )
-        cl_arr = _extract_aligned_metadata_column(counts_input, metadata, cl_name)
-        _validate_nonmissing_obs_array(cl_arr, f"metadata[{cl_name!r}]")
+        cl_pre = _extract_aligned_metadata_column(counts_input, metadata, cl_name)
+        _validate_nonmissing_obs_array(cl_pre, f"metadata[{cl_name!r}]")
     elif clusters is not None:
         if spec.cluster_var is not None:
             raise ValueError(
                 f"Cluster IDs specified in both formula `(1 | {spec.cluster_var})` and `clusters=...`; pass only one."
             )
+
+    inp = from_dataframe(
+        counts_input,
+        metadata,
+        formula,
+        contrast=contrast,
+        contrasts=contrasts,
+        reference_levels=reference_levels,
+        _snap_clusters=cl_pre,
+    )
+    if inp["contrast"] is None and inp["contrasts"] is None:
+        raise ValueError(
+            "A contrast must be specified via `contrast=...` (column name, tuple (var, case, ref), "
+            "or weight dict) or `contrasts={name: spec, ...}`."
+        )
+
+    cl_arr: np.ndarray | None
+    if cl_pre is not None:
+        cl_arr = cl_pre
+    elif clusters is not None:
         cl_arr = _extract_aligned_cluster_vector(clusters, inp["sample_ids"], inp["counts"].shape[1])
+        # Snap block-constant float64 covariates against explicit cluster vector as well
+        if inp["X"].ndim == 2 and cl_arr is not None:
+            for j_col in range(inp["X"].shape[1]):
+                if inp["column_names"][j_col] != "Intercept":
+                    inp["X"][:, j_col] = _snap_block_constant_noise(inp["X"][:, j_col], [cl_arr])
     else:
         cl_arr = inp["clusters"]
         if cl_arr is not None:
@@ -1458,6 +1530,8 @@ def run_de_dataframe(
             contrasts=inp["contrasts"],
             clusters=cl_arr,
             col_names=inp["column_names"],
+            fdr_method=fdr_method,
+            ortho_multi=ortho_multi,
             **kwargs,
         )
     else:
@@ -1467,6 +1541,8 @@ def run_de_dataframe(
             inp["contrast"],
             clusters=cl_arr,
             col_names=inp["column_names"],
+            fdr_method=fdr_method,
+            ortho_multi=ortho_multi,
             **kwargs,
         )
 
@@ -1814,7 +1890,13 @@ def _extract_feature_sample_matrix(
 
     # 1. DataFrame-like container
     if hasattr(table, "columns") and hasattr(table, "index") and not isinstance(table, Mapping):
-        raw_vals = table.to_numpy() if hasattr(table, "to_numpy") else np.asarray(table)
+        if hasattr(table, "to_numpy"):
+            try:
+                raw_vals = table.to_numpy(dtype=np.float64, na_value=np.nan)
+            except TypeError:
+                raw_vals = table.to_numpy()
+        else:
+            raw_vals = np.asarray(table)
         arr = np.asarray(raw_vals, dtype=np.float64)
         if arr.ndim != 2:
             raise ValueError(f"{name} must be 2-D, got shape {arr.shape}.")
@@ -2673,9 +2755,16 @@ def run_survival_dataframe(
     allow_positional: bool = False,
     feature_ids: Sequence[Any] | None = None,
     sample_ids: Sequence[Any] | None = None,
+    estimator: str = "auto",
+    fdr_method: str = "bh",
+    ortho_multi: str = "auto",
     **kwargs: Any,
 ) -> dict[str, Any]:
     """1-line survival / competing-risks screening from expression and clinical DataFrames or dicts.
+
+    Select estimator="marginal" on continuous expression to match R's
+    cluster sandwich analysis. The default retains hospital frailty when
+    clusters are supplied.
 
     Supports:
       - ``mode="finegray"`` (default): Fine-Gray competing risks via ``run_survival_finegray_cr2``
@@ -2691,6 +2780,17 @@ def run_survival_dataframe(
         run_survival_mundlak_frailty_cr2,
     )
 
+    if str(fdr_method).strip().lower() != "bh":
+        raise ValueError(
+            f"run_survival_dataframe currently supports fdr_method='bh' only (got {fdr_method!r}); "
+            "use run_de_dataframe / run_de for fdr_method='ihw' or 'np_lfdr'."
+        )
+    if str(ortho_multi).strip().lower() not in ("off", "auto"):
+        raise ValueError(
+            f"run_survival_dataframe does not support ortho_multi={ortho_multi!r}; "
+            "OrthoMulti v2.1 is supported on count-DE multi-contrast workflows (run_de_dataframe / run_de)."
+        )
+
     mode_l = str(mode).strip().lower()
     if mode_l in ("finegray", "fg", "competing_risks"):
         mode_norm = "finegray"
@@ -2704,17 +2804,16 @@ def run_survival_dataframe(
     n_clin, clin_idx = _table_len_and_index(
         clinical_df, probe_cols=(time_col, status_col), table_name="clinical_df"
     )
-    clin_cols = _extract_table_columns(clinical_df, n_clin, None, table_name="clinical_df")
-    for req_c in (time_col, status_col):
-        if req_c not in clin_cols:
-            raise KeyError(
-                f"Required column {req_c!r} not found in clinical_df (available: {sorted(clin_cols.keys())!r})."
-            )
+    req_clin_cols: list[str] = [time_col, status_col]
+    if cluster_col is not None and cluster_col not in req_clin_cols:
+        req_clin_cols.append(cluster_col)
+    if covariate_cols is not None:
+        cov_list_req = [covariate_cols] if isinstance(covariate_cols, str) else [str(c) for c in covariate_cols]
+        for c in cov_list_req:
+            if c not in req_clin_cols:
+                req_clin_cols.append(c)
+    clin_cols = _extract_table_columns(clinical_df, n_clin, req_clin_cols, table_name="clinical_df")
     if cluster_col is not None:
-        if cluster_col not in clin_cols:
-            raise KeyError(
-                f"cluster_col={cluster_col!r} not found in clinical_df (available: {sorted(clin_cols.keys())!r})."
-            )
         _validate_nonmissing_obs_array(clin_cols[cluster_col], f"clinical_df[{cluster_col!r}]")
 
     Y, feat_ids, samp_ids, meta_perm = _extract_feature_sample_matrix(
@@ -2743,7 +2842,15 @@ def run_survival_dataframe(
         samp_ids = np.asarray(sample_ids, dtype=object)
     fids_str = [str(f) for f in feat_ids]
 
-    if mode_norm == "finegray":
+    if estimator not in ("auto", "marginal"):
+        raise ValueError("Expected estimator='auto' or 'marginal'")
+    if estimator == "marginal":
+        from ._marginal import marginal_survival
+        if is_counts:
+            raise ValueError("Marginal models require continuous expression")
+        res = marginal_survival(Y, time_arr, status_arr, Z, mode_norm,
+                                clin_aligned.get(cluster_col), fids_str, samp_ids, **kwargs)
+    elif mode_norm == "finegray":
         if cluster_col is not None:
             res = run_survival_finegray_cr2(
                 Y,
@@ -3046,6 +3153,9 @@ def run_proteomics_dataframe(
     allow_positional: bool = False,
     feature_ids: Sequence[Any] | None = None,
     sample_ids: Sequence[Any] | None = None,
+    fdr_method: str = "bh",
+    ortho_multi: str = "auto",
+    eb_moderate: bool | None = None,
     **kwargs: Any,
 ) -> dict[str, Any]:
     """1-line proteomics differential abundance from log2 intensity and design DataFrames or dicts.
@@ -3055,19 +3165,32 @@ def run_proteomics_dataframe(
     composite quasi-likelihood). When ``mnar=False``, delegates to ``run_tmt_plex_proteomics``
     and attaches ``donor_evidence`` for Layer 2 receipt export.
     """
+    if str(fdr_method).strip().lower() != "bh":
+        raise ValueError(
+            f"run_proteomics_dataframe currently supports fdr_method='bh' only (got {fdr_method!r}); "
+            "use run_de_dataframe / run_de for fdr_method='ihw' or 'np_lfdr'."
+        )
+    if str(ortho_multi).strip().lower() not in ("off", "auto"):
+        raise ValueError(
+            f"run_proteomics_dataframe does not support ortho_multi={ortho_multi!r}; "
+            "OrthoMulti v2.1 is supported on count-DE multi-contrast workflows (run_de_dataframe / run_de)."
+        )
+
     from .plugins.cross_cohort import run_tmt_plex_proteomics
     from .plugins.peptide_proteomics import (
         build_proteomics_donor_evidence,
         run_proteomics_gh_mnar_de,
     )
 
+    spec_prot = parse_formula(formula)
+    req_prot_cols: list[str] = list(spec_prot.variables)
+    if spec_prot.cluster_var is not None and spec_prot.cluster_var not in req_prot_cols:
+        req_prot_cols.append(spec_prot.cluster_var)
+    if cluster_col is not None and cluster_col not in req_prot_cols:
+        req_prot_cols.append(cluster_col)
     n_des, des_idx = _table_len_and_index(design_df, table_name="design_df")
-    des_cols = _extract_table_columns(design_df, n_des, None, table_name="design_df")
+    des_cols = _extract_table_columns(design_df, n_des, req_prot_cols, table_name="design_df")
     if cluster_col is not None:
-        if cluster_col not in des_cols:
-            raise KeyError(
-                f"cluster_col={cluster_col!r} not found in design_df (available: {sorted(des_cols.keys())!r})."
-            )
         _validate_nonmissing_obs_array(des_cols[cluster_col], f"design_df[{cluster_col!r}]")
 
     Y, feat_ids, samp_ids, meta_perm = _extract_feature_sample_matrix(
@@ -3085,6 +3208,7 @@ def run_proteomics_dataframe(
         des_aligned,
         contrast=contrast,
         reference_levels=reference_levels,
+        _snap_clusters=(des_aligned[cluster_col] if cluster_col is not None else None),
     )
     c_vec = des["contrast_vector"]
     if c_vec is None:
@@ -3120,18 +3244,76 @@ def run_proteomics_dataframe(
     else:
         call_kw = dict(kwargs)
         ret_ev = bool(call_kw.pop("return_evidence", True))
-        res = run_tmt_plex_proteomics(
-            Y,
-            des["X"],
-            c_vec,
-            plex_ids=cl_arr,
-            **call_kw,
+        _tmt_only_keys = {
+            "variance_estimator",
+            "eb_mode",
+            "precursor_counts",
+            "singleton_arm_backstop",
+            "eb_small_n_threshold",
+            "max_iter",
+            "tol",
+            "use_native",
+            "mode_shift_warn_threshold",
+        }
+        use_cont_eb = (
+            cl_arr is None
+            and (
+                (eb_moderate is True)
+                or (eb_moderate is None and not bool(_tmt_only_keys.intersection(call_kw.keys())))
+            )
         )
-        out = dict(res)
+        if use_cont_eb:
+            from .continuous import run_continuous_de
+
+            cont_kw: dict[str, Any] = {}
+            for _k in (
+                "c_huber",
+                "eb_robust",
+                "eb_trend",
+                "lfc_threshold",
+                "gamma_scale",
+                "mu_scale_shift",
+                "normalization",
+                "weights",
+                "n_threads",
+            ):
+                if _k in call_kw:
+                    cont_kw[_k] = call_kw.pop(_k)
+            if call_kw:
+                raise TypeError(
+                    f"run_proteomics_dataframe(..., mnar=False, eb_moderate=True) received unsupported kwargs: {sorted(call_kw)}"
+                )
+            res = run_continuous_de(
+                Y,
+                des["X"],
+                c_vec,
+                clusters=None,
+                fdr_method=fdr_method,
+                ortho_multi=ortho_multi,
+                compute_omnibus=False,
+                **cont_kw,
+            )
+            out = dict(res)
+            out["converged"] = np.asarray(out["testable"], dtype=bool).copy()
+        else:
+            res = run_tmt_plex_proteomics(
+                Y,
+                des["X"],
+                c_vec,
+                plex_ids=cl_arr,
+                **call_kw,
+            )
+            out = dict(res)
         if ret_ev and "donor_evidence" not in out:
             Y_ev = Y
             if out.get("normalization") == "mode" and out.get("mode_shifts") is not None:
                 Y_ev = Y - np.asarray(out["mode_shifts"], dtype=np.float64)[None, :]
+            if use_cont_eb and "weights" in cont_kw and cont_kw["weights"] is not None:
+                w_ev = np.asarray(cont_kw["weights"], dtype=np.float64)
+                if w_ev.ndim == 1 and w_ev.shape == (Y_ev.shape[1],):
+                    Y_ev = np.where(w_ev[None, :] > 0.0, Y_ev, np.nan)
+                elif w_ev.shape == Y_ev.shape:
+                    Y_ev = np.where(w_ev > 0.0, Y_ev, np.nan)
             out["donor_evidence"] = build_proteomics_donor_evidence(
                 Y_ev,
                 des["X"],
@@ -3726,6 +3908,9 @@ def run_splicing_counts(
     return_donor_evidence: bool = True,
     feature_ids: Sequence[Any] | None = None,
     sample_ids: Sequence[Any] | None = None,
+    phi: Any | None = None,
+    fdr_method: str = "bh",
+    ortho_multi: str = "auto",
     **kwargs: Any,
 ) -> dict[str, Any]:
     """1-line alternative splicing / DTU inference from inclusion/total count tables and design metadata.
@@ -3736,6 +3921,10 @@ def run_splicing_counts(
     When ``method="auto"``, selects ``"ql_cm"`` if ``intron_cluster_ids`` / ``cluster_ids`` is
     provided and ``"ql_bb"`` otherwise (both emitting ``donor_evidence`` for Layer 2 receipts).
 
+    A numeric phi (scalar or one per event or intron group in first-seen
+    order) selects the fixed-dispersion profile and donor CR2 guard used by
+    native R. Leave phi unset for trend fitting, empirical Bayes and tail guards.
+
     Notes
     -----
     - ``intron_cluster_ids`` (alias ``cluster_ids``) specifies per-feature intron cluster IDs
@@ -3744,6 +3933,17 @@ def run_splicing_counts(
       ``design_df``) or ``(1 | donor)`` in ``formula``, NOT via ``cluster_ids``. Passing
       ``cluster_ids`` with ``method="ql_bb"`` or ``method="huber_bb"`` raises ``ValueError``.
     """
+    if str(fdr_method).strip().lower() != "bh":
+        raise ValueError(
+            f"run_splicing_counts currently supports fdr_method='bh' only (got {fdr_method!r}); "
+            "use run_de_dataframe / run_de for fdr_method='ihw' or 'np_lfdr'."
+        )
+    if str(ortho_multi).strip().lower() not in ("off", "auto"):
+        raise ValueError(
+            f"run_splicing_counts does not support ortho_multi={ortho_multi!r}; "
+            "OrthoMulti v2.1 is supported on count-DE multi-contrast workflows (run_de_dataframe / run_de)."
+        )
+
     from .plugins.splicing import run_splicing_de
 
     if intron_cluster_ids is not None and cluster_ids is not None:
@@ -3754,13 +3954,15 @@ def run_splicing_counts(
         )
     intron_cl = intron_cluster_ids if intron_cluster_ids is not None else cluster_ids
 
+    spec_spl = parse_formula(formula)
+    req_spl_cols: list[str] = list(spec_spl.variables)
+    if spec_spl.cluster_var is not None and spec_spl.cluster_var not in req_spl_cols:
+        req_spl_cols.append(spec_spl.cluster_var)
+    if donor_col is not None and donor_col not in req_spl_cols:
+        req_spl_cols.append(donor_col)
     n_des, des_idx = _table_len_and_index(design_df, table_name="design_df")
-    des_cols = _extract_table_columns(design_df, n_des, None, table_name="design_df")
+    des_cols = _extract_table_columns(design_df, n_des, req_spl_cols, table_name="design_df")
     if donor_col is not None:
-        if donor_col not in des_cols:
-            raise KeyError(
-                f"donor_col={donor_col!r} not found in design_df (available: {sorted(des_cols.keys())!r})."
-            )
         _validate_nonmissing_obs_array(des_cols[donor_col], f"design_df[{donor_col!r}]")
 
     k_mat, feat_ids, samp_ids, meta_perm = _extract_feature_sample_matrix(
@@ -3848,6 +4050,7 @@ def run_splicing_counts(
         des_aligned,
         contrast=contrast,
         reference_levels=reference_levels,
+        _snap_clusters=(des_aligned[donor_col] if donor_col is not None else None),
     )
     c_vec = des["contrast_vector"]
     if c_vec is None:
@@ -3916,19 +4119,25 @@ def run_splicing_counts(
     else:
         dids_str = [str(s) for s in samp_ids]
 
-    res = run_splicing_de(
-        k_mat,
-        n_mat,
-        des["X"],
-        c_vec,
-        clusters=donor_clusters,
-        cluster_ids=intron_cl,
-        feature_ids=fids_str,
-        donor_ids=dids_str,
-        method=method_use,
-        return_donor_evidence=return_donor_evidence,
-        **kwargs,
-    )
+    if phi is not None:
+        from ._marginal import fixed_splicing
+        res = fixed_splicing(k_mat, n_mat, des["X"], c_vec, method_use, intron_cl,
+                             donor_clusters, fids_str, samp_ids, return_donor_evidence,
+                             phi, **kwargs)
+    else:
+        res = run_splicing_de(
+            k_mat,
+            n_mat,
+            des["X"],
+            c_vec,
+            clusters=donor_clusters,
+            cluster_ids=intron_cl,
+            feature_ids=fids_str,
+            donor_ids=dids_str,
+            method=method_use,
+            return_donor_evidence=return_donor_evidence,
+            **kwargs,
+        )
 
     out = dict(res)
     out.setdefault("feature_ids", tuple(fids_str))

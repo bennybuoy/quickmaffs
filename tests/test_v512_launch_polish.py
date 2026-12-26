@@ -409,26 +409,21 @@ def test_h5ad_read_obs_slice_maps_negative_codes_to_none_and_blocks_bypass(tmp_p
 def test_doctor_probes_all_six_native_libs_wheel_safe(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """collect_doctor_report checks all 7/7 C++20 libs via find_native_library cleanly in wheel mode."""
+    """collect_doctor_report checks all 16/16 C99/C++20 libs via find_native_library cleanly in wheel mode."""
+    from quickmaffs._native_loader import NATIVE_LIBRARY_SPECS
+
     rep = cli_mod.collect_doctor_report()
-    assert rep["quickmaffs_version"] == "1.0.0"
+    assert rep["quickmaffs_version"] == "1.1.0"
     by_name = {b["name"]: b for b in rep["binaries"]}
-    required_seven = (
-        "libquickmaffs_core",
-        "libquickmaffs_splicing",
-        "libquickmaffs_sparse",
-        "libquickmaffs_linalg",
-        "libquickmaffs_exact",
-        "libquickmaffs_survival",
-        "libquickmaffs_manifold",
-    )
-    for lib_name in required_seven:
+    required_all = tuple(name for name, _, _ in NATIVE_LIBRARY_SPECS)
+    assert len(required_all) == 16
+    for lib_name in required_all:
         assert lib_name in by_name, f"Missing {lib_name} from doctor report"
         assert by_name[lib_name]["optional"] is False
         assert by_name[lib_name]["loaded"] is True
         assert by_name[lib_name]["symbols_ok"] is True
-    assert rep["required_binaries_total"] == 7
-    assert rep["required_binaries_ok"] == 7
+    assert rep["required_binaries_total"] == 16
+    assert rep["required_binaries_ok"] == 16
     assert rep["all_binaries_ok"] is True
 
     # Simulate wheel site-packages root outside the repo tree
@@ -439,9 +434,21 @@ def test_doctor_probes_all_six_native_libs_wheel_safe(
     monkeypatch.setattr(cli_mod, "_repo_root", lambda: fake_site)
     monkeypatch.setenv("QUICKMAFFS_NATIVE_DIR", str(core_path.parent))
     wheel_rep = cli_mod.collect_doctor_report()
-    assert wheel_rep["required_binaries_total"] == 7
-    assert wheel_rep["required_binaries_ok"] == 7
+    assert wheel_rep["required_binaries_total"] == 16
+    assert wheel_rep["required_binaries_ok"] == 16
     assert wheel_rep["all_binaries_ok"] is True
+
+    # Negative check: missing one of the new v1.1.0 C99 libraries must degrade doctor
+    real_find = cli_mod.find_native_library
+    monkeypatch.setattr(
+        cli_mod,
+        "find_native_library",
+        lambda name, **kw: None if name == "libquickmaffs_proof_carrier" else real_find(name, **kw),
+    )
+    deg_rep = cli_mod.collect_doctor_report()
+    assert deg_rep["all_binaries_ok"] is False
+    assert deg_rep["required_binaries_ok"] == 15
+    monkeypatch.setattr(cli_mod, "find_native_library", real_find)
 
     # Verify per-library env override (QUICKMAFFS_CORE_SO) is honored identically to runtime backend
     import shutil
@@ -461,7 +468,7 @@ def test_doctor_probes_all_six_native_libs_wheel_safe(
 
 
 def test_v512_metadata_packaging_readme_and_ci_hygiene() -> None:
-    assert quickmaffs.__version__ == "1.0.0"
+    assert quickmaffs.__version__ == "1.1.0"
 
     pyproject_txt = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
     citation_txt = (REPO_ROOT / "CITATION.cff").read_text(encoding="utf-8")
@@ -495,17 +502,17 @@ def test_v512_metadata_packaging_readme_and_ci_hygiene() -> None:
         assert any("setuptools>=77" in r for r in reqs), reqs
         proj = parsed_pp["project"]
         assert proj["name"] == "quickmaffs"
-        assert proj["version"] == "1.0.0"
+        assert proj["version"] == "1.1.0"
         urls = proj.get("urls", {})
         for k in ("Homepage", "Repository", "Issues"):
             assert k in urls and urls[k].startswith("https://"), f"Missing URL {k}"
         assert all("scipy" not in d.lower() for d in proj["dependencies"])
     else:
-        assert 'version = "1.0.0"' in pyproject_txt
+        assert 'version = "1.1.0"' in pyproject_txt
         assert "setuptools>=77" in pyproject_txt
         assert "[project.urls]" in pyproject_txt
 
-    assert 'version: "1.0.0"' in citation_txt
+    assert 'version: "1.1.0"' in citation_txt
     for req_line in (
         "include CITATION.cff",
         "include README.md",
@@ -515,6 +522,8 @@ def test_v512_metadata_packaging_readme_and_ci_hygiene() -> None:
         "include native/Makefile",
         "include native/*.cpp",
         "include native/*.hpp",
+        "include native/*.c",
+        "include native/*.h",
     ):
         assert req_line in manifest_txt, f"Missing {req_line!r} in MANIFEST.in"
 
@@ -548,7 +557,7 @@ import quickmaffs
 from quickmaffs.plugins.singlecell import _dense_to_csr, fit_singlecell_cr2
 from quickmaffs.streaming import ChunkedCSRStream, run_streaming_cell_cr2
 
-assert quickmaffs.__version__ == "1.0.0"
+assert quickmaffs.__version__ == "1.1.0"
 
 # Singleton donors route cleanly to cell_csr under mode="auto"
 rng = np.random.default_rng(7)

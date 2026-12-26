@@ -583,7 +583,7 @@ def test_run_splicing_counts_rejects_duplicate_and_mismatched_feature_ids() -> N
 # =============================================================================
 
 
-def test_quickmaffs_verify_zero_scipy_18_of_18_and_identical_seal() -> None:
+def test_quickmaffs_verify_zero_scipy_21_of_21_and_identical_seal() -> None:
     import quickmaffs as _qm
     pkg_root = Path(_qm.__file__).resolve().parents[1]
     env = dict(os.environ)
@@ -613,8 +613,10 @@ def test_quickmaffs_verify_zero_scipy_18_of_18_and_identical_seal() -> None:
     assert p_zero.returncode == 0, f"STDOUT:\n{p_zero.stdout}\nSTDERR:\n{p_zero.stderr}"
     d_zero = json.loads(p_zero.stdout.strip().splitlines()[-1])
     assert d_zero["rc"] == 0
-    assert d_zero["passed"] == 18
-    assert d_zero["total"] == 18
+    # 21 mathematical verification gates (distinct from the 18 unified harness
+    # checks: 1 build + 16 receipts + 1 verify in audits/verify_all_receipts.py).
+    assert d_zero["passed"] == 21
+    assert d_zero["total"] == 21
     assert len(d_zero["content_seal"]) == 64
 
     # Compare against normal run (with SciPy present if installed in test env)
@@ -636,7 +638,7 @@ def test_quickmaffs_verify_zero_scipy_18_of_18_and_identical_seal() -> None:
     )
     assert p_norm.returncode == 0, f"STDOUT:\n{p_norm.stdout}\nSTDERR:\n{p_norm.stderr}"
     d_norm = json.loads(p_norm.stdout.strip().splitlines()[-1])
-    assert d_norm["rc"] == 0 and d_norm["passed"] == 18
+    assert d_norm["rc"] == 0 and d_norm["passed"] == 21
     assert d_zero["content_seal"] == d_norm["content_seal"]
 
 
@@ -822,7 +824,7 @@ def test_receipt_10_and_v5_harness_fail_closed_on_missing_r(
     assert summary["receipts"][0]["r_verified"] is False
     assert summary["quickmaffs_verify"]["passed"] is True
     assert summary["quickmaffs_verify"]["scipy_blocked"] is True
-    assert summary["quickmaffs_verify"]["gates_passed"] == 18
+    assert summary["quickmaffs_verify"]["gates_passed"] == 21
 
 
 # =============================================================================

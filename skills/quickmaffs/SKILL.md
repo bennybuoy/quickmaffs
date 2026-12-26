@@ -1,146 +1,135 @@
 ---
 name: quickmaffs
 description: >-
-  Run cluster-robust, outlier-resistant statistical inference across bulk RNA-seq,
-  Cancer Mode oncology, million-cell .h5ad streaming and continuous-manifold single-cell DE,
-  competing-risks and longitudinal survival, spatial transcriptomics, CRISPR Perturb-seq,
-  single-cell multiome, clinical TMT/MNAR proteomics, and alternative splicing using QuickMAFFS
-  (Python or R/Bioconductor), and export standalone vanilla Base-R verification receipts.
+  Run cluster-robust, outlier-resistant statistical inference across bulk RNA-seq
+  (including small-n, sparse zero-inflated, multi-contrast, and geometric/TREAT),
+  Cancer Mode oncology, continuous microarray/proteomics, few-cluster GLMM-EB,
+  million-cell .h5ad streaming, post-selection count thinning & Besag-Clifford MC,
+  competing-risks and longitudinal survival, spatial transcriptomics & AEL donor EL,
+  CRISPR Perturb-seq, single-cell multiome, joint RNA+MNAR proteomics, alternative
+  splicing, and genome-wide coupled-prior causal sensitivity using QuickMAFFS
+  (Python or zero-Python native R), plus standalone vanilla Base-R receipts.
 ---
 
-# QuickMAFFS Statistical Inference Skill
+# QuickMAFFS v1.1.0 Statistical Inference Skill
 
-Use `quickmaffs` (Python `pip install quickmaffs`, or R `remotes::install_github("bennybuoy/quickmaffs", subdir = "r")`) for large, noisy, clustered, or multi-donor biomedical datasets where standard tools underestimate biological-replicate variance, choke on RAM, or collapse under outliers and compositional shifts.
+Use `quickmaffs` (Python `pip install quickmaffs`, or zero-Python native R `R CMD INSTALL r` / `remotes::install_github("bennybuoy/quickmaffs", subdir = "r")`) for finite-sample, cluster-robust, outlier-resistant differential inference across small-`n` and large multi-donor biomedical cohorts.
 
-QuickMAFFS requires **only NumPy** (zero SciPy, zero pandas, zero AnnData required in minimal Python environments). Check installation and native C++20 libraries via CLI: `python3 -m quickmaffs doctor` and `python3 -m quickmaffs verify`.
-
----
-
-## Step 1: Scope Check (Use QuickMAFFS vs Legacy Tools)
-
-- **Use QuickMAFFS when:**
-  - Data are clustered by patient, donor, hospital, CRISPR guide, or TMT plex (multiple cells, spots, junctions, visits, or samples per biological unit).
-  - Bulk designs have many covariates/fixed effects (`p > 16`), multiple contrasts, outliers, tumour purity/ploidy/stroma confounding, or global RNA-load shifts.
-  - Opening a single-cell `.h5ad` atlas exceeds laptop/workstation RAM (streams directly off disk in ~2 GiB peak RAM).
-  - You need clinical Fine-Gray competing risks, leak-free longitudinal landmarking, MNAR proteomics, `SF3B1`/DTU splicing, or reviewer-verifiable Base-R receipts.
-- **Prefer `edgeR` / `limma-voom` instead when:**
-  - The study is a small, clean, unclustered `4 vs 4` cell-line or inbred-mouse experiment without outliers or clustering.
-  - A downstream workflow strictly requires a batch-corrected count matrix rather than direct differential inference.
+QuickMAFFS requires **only NumPy** in Python (zero SciPy, zero pandas, zero AnnData required; **16 compiled C99/C++20/OpenMP libraries**) and **zero Python / zero `reticulate`** in R (**27 registered native `.Call()` routines / 31 exported R functions**, with `22/22` C/C++ source files in `r/src/` mirrored byte-for-byte with `native/`). Check installation and built-in verification gates via CLI: `python3 -m quickmaffs doctor` and `python3 -m quickmaffs verify` (`21/21` zero-SciPy gates).
 
 ---
 
-## Step 2: Pre-Flight Data Integrity & QC Checklist (Run Before Modeling)
+## Step 1: Scope Check (Choosing the Right QuickMAFFS Mode)
 
-Before fitting any statistical model on a public or clinical dataset, run these fast, zero-assumption integrity checks on the raw matrices and metadata:
-
-1. **Exact matrix-vs-metadata alignment:** Never assume matrix rows/columns are in the same order as a metadata table. Align explicitly by sample/cell ID and verify exact library sums against metadata total-count columns (e.g. `nCount_RNA`) before fitting.
-2. **Multi-panel / multi-batch gene coverage:** Check whether different slides, runs, or batches use different gene/protein panels. Restrict cross-batch analyses to the shared panel rather than treating unmeasured panel genes as biological zeros, and strip control probes (`NegPrb*`, `Negative*`, `SystemControl*`, `NegCodeword*`, ERCC spike-ins) before biological DE/spatial fits.
-3. **Sample / sex-label swap audit (RNA/multi-omic cohorts):** Whenever `Sex` metadata and sex-chromosome markers (`RPS4Y1`, `DDX3Y`, `KDM5D`, `UTY`, `XIST`) are present, verify per-sample concordance against labelled `Sex`. In single-cell or spatial tumour cohorts, check across both epithelial AND non-epithelial (immune/stromal) lineages: discordant `RPS4Y1`/`XIST` across **every** lineage and FOV indicates a whole-sample label swap, whereas low epithelial `RPS4Y1` with high immune/stromal `RPS4Y1` indicates somatic tumour loss of Y (LOY).
-4. **Spatial protein-stain vs RNA marker concordance (imaging spatial):** On multiplex spatial cohorts combining protein morphology stains with RNA counts, do **not** stop at overall slide medians or missingness counts. Compute **per-slide and per-FOV** rank correlation or compartment AUROC between each protein channel and its canonical RNA markers. Flat or inverted (`r < 0` / `AUROC < 0.5`) channels expose staining failure, autofluorescence, or channel/orientation artefacts even when RNA counts are completely valid.
-5. **Spatial negative-control probe audit (both compartment AND global spikes):** Run `quickmaffs.audit_spatial_negative_controls(counts, gene_names, neg_mask, is_target, donors, background_covariate)` and inspect **both** `flagged_features` (compartment-enriched probes) AND `flagged_global_spikes` (single negative probes eating `>= 0.5%` of a donor's total library or spiking `>= 20x` above median negative probes uniformly across tissues).
-6. **Quality-flag & batch-confounding audit:** Before filtering on upstream QC labels or dropping batches:
-   - Cross-tabulate QC labels and batch/slide/hospital IDs against clinical arms using `quickmaffs.confounding_preflight_gate()` (VIF/collinearity) and `quickmaffs.confined_normal_guard(is_tumor=..., batch=...)` (batch-confined normal traps).
-   - Check whether any upstream QC flag imposes an **upper-tail** count/area cutoff (which can silently strip large proliferating cells) or drops 100% of one clinical subgroup.
-7. **Clinical / longitudinal / proteomics integrity checks:** Check survival status coding and competing-event fractions before choosing Cox vs Fine-Gray; inspect extreme single-visit recording spikes in longitudinal labs before fitting unweighted LME; check TMT plex-vs-arm balance and sample mode shifts in proteomics; check whether splicing counts have zero-coverage introns or unbalanced mutation carriers.
+- **QuickMAFFS covers both small-`n` and large clustered studies:**
+  - **Small-`n` unclustered bulk (`3v3`-`8v8`, clean, spiked, or sparse/zero-inflated):** Default `run_de()` (`eb_mode="auto"`, Phipson-Smyth `robust_two_sided` empirical Bayes with `d0_cap=50`) delivers outlier-resistant, FDP-tight arithmetic NB-Huber inference; pass `estimand="geometric"` (`run_log_wls_de`, TMM + exact-zero-residual-df `voom` WLS + adaptive Huber-M + exact McCarthy-Smyth `TREAT`) for `log2`-CPM geometric fold changes and sparse/zero-inflated small-`n` designs.
+  - **Clustered / multi-donor / many-covariate cohorts:** Biological units are patient, donor, hospital, CRISPR guide, or TMT plex (`clusters=` / `(1 | donor)` / `run_glmm_reml_eb`).
+  - **Multi-group designs (`>= 3` groups):** Opt into `ortho_multi="on", fdr_method="np_lfdr"` for `+5` to `+9.4 pp` TPR at lower FDP (`ortho_multi="on"` alone is an exact `0.0`-ULP no-op on 2-group designs; note `fdr_method="np_lfdr"` still applies empirical-Bayes local FDR to `q_comp`/`q_scale` on 2-group designs).
+  - **Out-of-core single-cell, post-selection thinning, spatial AEL, joint RNA+MNAR proteomics, survival, splicing, and coupled-prior confounding sensitivity:** All supported natively in C99/C++20 and R.
+- **Only step outside QuickMAFFS when:** A downstream workflow strictly requires an upstream read aligner, peak caller, or batch-corrected count matrix rather than statistical inference.
 
 ---
 
-## Step 3: Pick the Exact Wrapper (Python & R)
+## Step 2: Pre-Flight Data Integrity & QC Checklist (Run Before Modelling)
 
-| Domain / Data | Python Entry Point | R Entry Point (`library(quickmaffs)`) | Replaces |
-| :--- | :--- | :--- | :--- |
-| **Bulk RNA-seq** | `quickmaffs.run_de_dataframe(counts_df, meta_df, formula, contrast=...)` or `quickmaffs.run_de(counts, X, contrast, clusters=...)` | `quickmaffs_de(dds_or_counts, formula = ..., contrast = ...)` | `DESeq2`, `edgeR`, `limma-voom` |
-| **Cancer Mode Oncology** | `quickmaffs.run_oncology_de(...)`, `confined_normal_guard(...)`, `run_composition_controlled_de(...)` | `quickmaffs_oncology(...)` | Bulk tumour-normal DE + manual stroma checks |
-| **Streaming `.h5ad` / scRNA-seq** | `quickmaffs.run_streaming_h5ad(path, formula, contrast, cluster_col=..., mode="pseudobulk"\|"manifold")` | Python recommended (`h5py`) | `anndata` + `decoupler` + `edgeR`, cell-level `Scanpy` |
-| **In-memory `AnnData`** | `quickmaffs.run_de_anndata(adata, formula, contrast=..., singlecell_mode="auto"\|"manifold")` | Python recommended | `Scanpy` / `pydeseq2` |
-| **Competing-Risks / Cox Survival** | `quickmaffs.run_survival_dataframe(expr_df, clinical_df, time_col=..., status_col=..., cluster_col=..., mode="finegray"\|"cox")` | `quickmaffs_survival(...)` | `survival::finegray`, `cmprsk` |
-| **Longitudinal Landmarking** | `quickmaffs.run_longitudinal_dataframe(...)`, `LongitudinalTrajectoryEncoder` | `quickmaffs_longitudinal(...)` | `lme4::lmer` + `survival::coxph` |
-| **Spatial Gradients & Niches** | `quickmaffs.run_spatial_anndata(...)`, `run_spatial_gradient_cr2(...)`, `run_spatial_multidf_spectral_cr2(...)`, `summarize_spatial_border_peaks(...)`, `run_spatial_lr_niche_cr2(...)` | Python recommended | `SPARK-X`, `Squidpy` |
-| **CRISPR Perturb-seq** | `quickmaffs.run_perturb_anndata(adata, guide_col=..., target_col=..., nt_label=...)` or `run_perturb_v4_cr2(...)` | Python recommended | Cell-level `Scanpy` / `MAST` |
-| **Single-Cell Multiome** | `quickmaffs.run_multiome_mudata(mdata, donor_col=..., cell_type_col=...)` or `run_multiome_peak_gene_cr2(...)` | Python recommended | `Signac::LinkPeaks` |
-| **Clinical TMT / DIA Proteomics** | `quickmaffs.run_proteomics_dataframe(intensity_df, design_df, formula, contrast, cluster_col=..., mnar=True)` or `run_tmt_plex_proteomics(...)` | `quickmaffs_proteomics(...)` | `limma` + `duplicateCorrelation`, `DEqMS` |
-| **Alternative Splicing / DTU** | `quickmaffs.run_splicing_counts(counts_k, counts_n, design_df, formula, contrast, intron_cluster_ids=..., donor_col=...)` | `quickmaffs_splicing(...)` | `edgeR::diffSpliceDGE`, `satuRn` |
+1. **Exact matrix-vs-metadata alignment:** Align sample/cell IDs explicitly and verify library sums against metadata totals (`nCount_RNA`) before fitting.
+2. **Multi-panel / multi-batch gene coverage:** Restrict cross-batch analyses to the shared measured panel rather than encoding unmeasured genes as zeros, and strip negative-control probes (`NegPrb*`, `Negative*`, `SystemControl*`, `NegCodeword*`, ERCC spike-ins) before biological fits.
+3. **Sample / sex-label swap audit:** Check `RPS4Y1`, `DDX3Y`, `KDM5D`, `UTY`, `XIST` against labelled `Sex`. In tumour single-cell/spatial data, check both epithelial and immune/stromal lineages to separate whole-sample swaps from somatic loss of Y (LOY).
+4. **Spatial protein-stain vs RNA concordance:** Compute per-slide and per-FOV rank correlation or compartment AUROC between morphology channels and canonical RNA markers (`r < 0` or `AUROC < 0.5` flags collapsed staining or orientation artefacts).
+5. **Spatial negative-control audit:** Run `quickmaffs.audit_spatial_negative_controls(counts, gene_names, neg_mask, is_target, donors, background_covariate)` and inspect both `flagged_features` and `flagged_global_spikes`.
+6. **Collinearity & batch-confounding audit:** Run `quickmaffs.confounding_preflight_gate()` (VIF/collinearity) and `quickmaffs.confined_normal_guard(is_tumor=..., batch=...)` before dropping batches or filtering on upstream QC flags.
+7. **Clinical / proteomics / splicing integrity checks:** Verify Fine-Gray status coding (`0=censored, 1=primary, 2=competing`), inspect single-visit lab outliers, check TMT plex-vs-arm balance and sample mode shifts, and check zero-coverage introns.
 
 ---
 
-## Step 4: Mandatory Guardrails & Zero-SciPy / Spatial Patterns
+## Step 3: Exact Entry Points (Python & Zero-Python Native R)
 
-1. **Always cluster on the true biological replicate:** Pass `(1 | donor)` in the formula or `cluster_col="donor_id"` / `donor_col="donor_id"` / `cluster_col="hospital"` / `cluster_col="plex_id"`. Never treat individual cells, spatial spots, or repeated patient visits as independent replicates.
+| Domain / Task | Python Entry Point | Native R Entry Point (`library(quickmaffs)`, zero Python) |
+| :--- | :--- | :--- |
+| **Bulk RNA-seq (arithmetic NB-Huber or geometric `voom`+`TREAT`)** | `quickmaffs.run_de_dataframe(counts_df, meta_df, formula, contrast=...)` or `quickmaffs.run_de(counts, X, contrast, eb_mode="auto", estimand="arithmetic"\|"geometric", lfc_threshold=0.0)` | `quickmaffs_de(dds_or_counts, formula = ..., contrast = ...)` |
+| **Continuous Microarray / Pre-Logged Omics** | `quickmaffs.run_continuous_de(Y, X, contrast=..., c_huber="adaptive", eb_robust=True, eb_trend="auto")` | `quickmaffs_continuous_wls_huber(Y, X, contrast, weights = NULL, c_huber = NULL)` |
+| **Cancer Mode Oncology** | `quickmaffs.run_oncology_de(...)`, `confined_normal_guard(...)`, `run_composition_controlled_de(...)` | `quickmaffs_oncology(...)` |
+| **Few-Cluster Repeated Measures & TMT `GLMM-EB`** | `quickmaffs.glmm_eb.run_glmm_reml_eb(Y, X, contrast, cluster_id)` / `run_glmm_pair_eb(...)` | `quickmaffs_glmm_eb_fit(Y, X, contrast, cluster, ...)`, `quickmaffs_glmm_pair_eb(...)`, `quickmaffs_glmm_crossed_eb(...)` |
+| **Clinical TMT / DIA / Bridge-TMT / Crossed GLMM** | `quickmaffs.run_proteomics_dataframe(...)`, `run_bridge_tmt_proteomics(...)`, `run_glmm_dataframe(...)` | `quickmaffs_proteomics(...)`, `quickmaffs_bridge_tmt(...)`, `quickmaffs_glmm(...)` |
+| **Joint RNA + MNAR Proteomics (Crossed Donor x Plex + Calibration)** | `quickmaffs.joint_multiomic.run_joint_rna_prot(rna, protein, X, contrast, donor=..., plex=..., sample_ids=(ids_r, ids_p), tissue=(t_r, t_p), condition=(c_r, c_p), missing="dpc", dpc=..., kappa=1.0, kappa_se=..., dpc_cov=..., dpc_group=..., cal_df=...)` | `quickmaffs_joint_rna_prot(rna, protein, X, contrast, donor, ...)` |
+| **Streaming `.h5ad` & Continuous Manifold scRNA-seq** | `quickmaffs.run_streaming_h5ad(path, formula, contrast, cluster_col=..., mode="pseudobulk"\|"manifold")` / `run_de_anndata(...)` | Python recommended (`h5py`) |
+| **Post-Selection Count Thinning & Besag-Clifford MC** | `quickmaffs.thinning.thin_counts(y, ...)`, `thin_gaussian(...)`, `selective_de(...)`, `thinned_bimodality(counts, arm, library_size, donor=..., draws=1000000, h_stop=20)` | `quickmaffs_thin_poisson_split(...)`, `quickmaffs_thin_gaussian_split(...)`, `quickmaffs_thinned_bimodality_bc(counts, depth, arm, donor = NULL, ...)` |
+| **Spatial Gradients, Donor Matching & AEL Donor EL** | `quickmaffs.run_spatial_anndata(...)`, `run_spatial_gradient_cr2(...)`, `quickmaffs.spatial_reml.spatial_plan(...)`, `spatial_de(..., inference="ael")`, `donor_el_test(effects, active_mask=..., inference="ael", adjust="BY")` | `quickmaffs_spatial_match_eval(...)`, `quickmaffs_spatial_donor_el(effects, active_mask = NULL, mu0 = 0, el_mode = "ael_bartlett_f")` |
+| **Coupled-Prior & Fixed-Prior Causal Sensitivity** | `quickmaffs.causal_sens.coupled_sensitivity_bounds(theta, rss_raw, contrast_info, df_residual, *, df_prior=..., s2_prior=..., a=..., b=..., pi_z=..., panel_mode=False, frontier=True)` / `sensitivity_bounds(...)` | `quickmaffs_causal_sens_coupled(theta, rss_raw, contrast_info, df_residual, df_prior = 0, ..., panel = FALSE)` / `quickmaffs_causal_sens_bounds(...)` |
+| **Competing-Risks / Cox Survival & Longitudinal Landmarking** | `quickmaffs.run_survival_dataframe(...)`, `run_longitudinal_dataframe(...)`, `LongitudinalTrajectoryEncoder` | `quickmaffs_survival(...)`, `quickmaffs_longitudinal(...)` |
+| **CRISPR Perturb-seq, Single-Cell Multiome & Splicing** | `quickmaffs.run_perturb_anndata(...)`, `run_multiome_mudata(...)`, `run_splicing_counts(...)` | `quickmaffs_splicing(...)` (Perturb/Multiome: Python) |
+| **Certified Proof Carrier & Base-R Receipts** | `quickmaffs.proof_carrier.autopilot(...)`, `run_certified(...)`, `generate_bulk_feature_receipt(...)`, `verify_receipt_replay(...)` | `quickmaffs_proof_preflight(...)`, `quickmaffs_receipt(...)` |
+
+---
+
+## Step 4: Mandatory Guardrails & Exact API Conventions
+
+1. **Always cluster on the true biological replicate:** Pass `(1 | donor)` in formulas or `clusters=` / `cluster_col=` / `cluster_id=` / `donor_col=`. Never treat individual cells, spatial spots, or repeated visits as independent replicates.
 2. **Zero-SciPy / zero-pandas usage:**
-   - Construct sparse count matrices without SciPy via `quickmaffs.SparseCSR(data, indices, indptr, shape)` (or `SparseCSC`; convert orientation via `.T.tocsr()`, and subset rows/columns in `O(nnz)` via `csr.slice(rows=..., cols=...)`).
-   - `quickmaffs.design_from_formula(formula, meta_dict)` works directly on a plain Python `dict` of NumPy arrays (zero `pandas` required), and wrapper `res["summary"]` falls back cleanly to a plain column `dict` when `pandas` is absent.
-   - `run_de_dataframe()` / `run_de()` expect `(genes x samples)` raw counts. For continuous `log2` microarrays or pre-logged non-count RNA-seq matrices, use `run_proteomics_dataframe(..., mnar=False)` (filtering out unexpressed `>= 50%` zero-floor rows first for clean variance priors).
-3. **Bulk RNA-seq & multi-contrast:**
-   - `contrast` and `contrasts` are mutually exclusive. For categorical factors pass `("var", "case", "ref")`; for numeric binary/continuous columns pass `contrast="var"`. Cast integer-coded batch columns (e.g. `batch = 1..5`) to strings before passing to formulas so they are encoded as categorical dummies rather than a linear trend.
-   - For paired donor bulk cohorts (`1:1` tumour-normal across many donors), prefer `~ condition + (1 | donor)` CR2 clustering over fixed-effect donor dummies (`~ condition + donor`), which can drop thousands of genes to pair-level zero separation.
-   - For multiple contrasts on one cohort, pass `contrasts={"name": ("var", "case", "ref"), ...}` once so QuickMAFFS shares one GLM fit and CR2 cache.
-   - **`gamma_scale = 0.25` is already the built-in default** across `run_de`, `run_streaming_h5ad`, `run_oncology_de`, and R `quickmaffs_de` (representing an unmeasured `+/- 0.25 log2` ~ `+/- 19%` total-RNA shift SD, or `+/- 41%` at 2 SD; every run still returns both relative `p_comp`/`q_comp` and RNA-load-bounded `p_scale`/`q_scale` plus per-gene `gamma_star`, while `res["summary"]` `pvalue`/`qvalue` reflect the primary scale-propagated test). Leave `gamma_scale = 0.25` on standard RNA-seq without spike-ins; set `gamma_scale = 0` when you have external ERCC/SIRV spike-ins, know total mRNA per cell did not shift, or explicitly want relative-share changes only; tighten to `0.15` only in Cancer Mode with measured `tms=` or `rnamp_fold=`; raise to `0.35-0.50` only when large unmeasured hypertranscription (e.g. MYC amplification) is suspected. Respect `res["testable"]`; untestable SEs are `NaN`.
-   - Opt into `norm_method="hodge", shrinkage="ash"` for asymmetric bulk DE storms (`>= 30` testable genes, typically `N <= 300`; pairwise Hodge scales `O(N^2 G)`, so prefer default `unbiased` on large `N > 500` bulk or multi-cell-type pseudobulk cohorts). Note: when `modal_ambiguous == True` (e.g. comparing two distinct cell types where `> 50%` of genes move), QuickMAFFS emits a `UserWarning` and widens `gamma_scale_effective` safely; compare with `norm_method="unbiased"` for cell-type contrasts.
-4. **Cancer Mode oncology:**
-   - Run `quickmaffs.confined_normal_guard(is_tumor=..., batch=...)` first on tumour-normal cohorts to catch hospital/TSS batch traps.
-   - Do **not** manually tighten `gamma_scale` to `0.15` when you only have DNA purity + ploidy (`run_oncology_de` intentionally retains `0.25` unless measured `tms=` or `rnamp_fold=` is supplied; raise `max_iter=100` on high-`p` multi-batch oncology designs if genes hit the 50-iter default).
-   - Use `run_composition_controlled_de()` with lineage marker panels (e.g., CAF/stroma) and 1:1 caliper matching to separate tumour-intrinsic hits from stromal confounding.
-   - For common (12%-26%) amplicon or ectopic drivers on tumour-heavy cohorts with a powered normal panel (`n_ctrl >= 10`), supplement default label-blind `detect_subpopulation_drivers(..., threshold_mode="pooled")` with `threshold_mode="control"`.
-5. **Spatial transcriptomics (CosMx / Xenium / Visium):**
-   - **Orientation:** Low-level engines (`run_spatial_gradient_cr2`, `run_spatial_multidf_spectral_cr2`, `summarize_spatial_border_peaks`, `run_spatial_lr_niche_cr2`, `audit_spatial_negative_controls`) take **gene-by-cell `(G, N)`** `SparseCSR` or dense arrays. `run_spatial_anndata` takes cell-by-gene `(N, G)` inside `adata.X` (and accepts a lightweight duck-typed object with `.X`, `.obs`, `.var`, `.obsm["spatial"]` when `anndata` is not installed).
-   - **Automatic boundary distance:** Pass `domain_col="niche", target_domain="Tumor", reference_domain="Stroma"` to `run_spatial_anndata` (or `domain_labels=..., target_domain=..., reference_domain=...` to `run_spatial_gradient_cr2`) so QuickMAFFS computes exact signed Euclidean boundary distance automatically - do not substitute a crude binary indicator unless testing an explicit binary contrast.
-   - **Scale to full cohorts with FOV-level `section_ids` and pinned BLAS threads:** On multi-FOV imaging slides (CosMx/Xenium), pass **donor-nested FOV section IDs** (`section_ids = Donor|Slide|FOV`, or `Donor|Slide` when a slide mixes multiple donors) and convert pixel coordinates to microns first so spatial defaults (`border_half_width=25.0`, `deep_threshold=40.0`) match physical units. Pin **`OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1`** even on single-process multi-FOV spatial Nyström runs (prevents 10x-18x OpenBLAS thrashing on `(2000, 256)` SVD/QR). Do not panic-subsample a 500k-cell cohort down to 1,400 cells.
-   - **Always pass `background_covariate=cell_area`** when cell area is available: omitting area can shift stromal spatial slopes substantially when cell sizes differ across compartments.
-   - **Non-monotonic border walls & L-R niches:** Use `run_spatial_multidf_spectral_cr2(..., spline_df=3)` + `summarize_spatial_border_peaks(...)` (note: `decay_scale` dict keys match `res_multidf["donor_ids"]`, or also pass `section_ids=...`) for interface-peaking genes, and `run_spatial_lr_niche_cr2(...)` for donor-replicated paracrine ligand-receptor co-gradients.
-   - **Spatial p-value glossary:** Primary donor-replicated partial conjunction is `p_pc_dir` / `q_pc_bh` on 1-df gradient (or `p_pc` / `q_pc_bh` on multi-df splines; default replication threshold `r = ceil(2P/3)` for `P >= 2`, configurable via `r=`); `p_donor_signflip` / `q_donor_signflip_bh` is the secondary donor sign-flip test. Report them distinctly and never label sign-flip hits as partial-conjunction passes.
-6. **Single-cell `.h5ad` streaming vs continuous manifold:**
-   - Under strong mega-donor cell-count imbalance (`10x-50x`) + donor correlation, prefer `mode="pseudobulk"`.
-   - For CELLxGENE raw counts, pass `x_key="raw/X"` (strictly binds `/raw/var` in `pseudobulk`/`cell_cr2`; QuickMAFFS warns if `/X` contains negative/non-integer values while `/raw/X` exists). Pass `cell_mask=` to filter QC-failed cells, outlier donors, or subgroups out-of-core without copying the `.h5ad`.
-   - Note: `cell_type_col="cell_type"` creates `(donor, cell_type)` pseudobulk units clustered by `cluster_col` without automatically adding `cell_type` to `formula`; include `+ cell_type` in `formula` if adjusting for lineage means.
-   - `mode="manifold"` returns `p_global` and `p_omni` (not `p_comp`), and does not feed `generate_streaming_feature_receipt()`.
-7. **Survival & longitudinal:**
-   - `status_col` integer coding for Fine-Gray is `0 = censored, 1 = primary event, 2 = competing event` (verify dataset event coding and recode competing events to `2` before fitting); for `mode="cox"` pass binary `0 = censored, 1 = event`.
-   - Feature rows in `run_survival_dataframe` must be finite (impute or drop missing values per feature first). When clustering many matched strata (`H > 100`), pass **`tau2_fixed=0.0`** to bypass dense `(H, H)` Laplace frailty REML while retaining CR2 cluster variance, or use `cluster_col=None` for unclustered patient-level sandwich SEs.
-   - On clinical EHR labs with extreme recording spikes, pass `lme_robust="student_t", lme_df=4.0` (automatically falls back to Gaussian EM on discrete zero-atom/binary scales or variance collapse). Always inspect `slope_identifiable` and `n_patients_observed`: on asynchronous multi-lab EHR panels where a test is only measured in `< 80%` of patients, fit that sparse lab separately on its observed patient subset to avoid informed-presence prior-mean imputation bias. Note that unclustered `run_longitudinal_dataframe(..., cluster_col=None)` sets `donor_evidence=None`; use years (or multiply `log_hr_slope * SD(gamma_blup)`) when reporting longitudinal slope log-HRs.
-   - For cross-validated survival models, use `LongitudinalTrajectoryEncoder(landmark_time=...).fit(...)` / `.transform(...)` to guarantee zero post-landmark and zero test-batch leakage.
-8. **Alternative splicing, Perturb-seq & Multiome:**
-   - **Splicing (`run_splicing_counts`):** Set `design_df.index` to sample IDs; pass per-feature intron clusters via **`intron_cluster_ids=`** (used by `ql_cm`) and sample/donor clusters via **`donor_col=`**. Never pass donor IDs to `cluster_ids`. Note: `generate_splicing_feature_receipt` supports two-arm designs (`donor_two_arm`), not covariate-stratified two-arm designs (`donor_stratified_two_arm`).
-   - **Perturb-seq (`run_perturb_anndata` / `run_perturb_v4_cr2`):** `run_perturb_v4_cr2` expects `(genes, cells)` CSR and defaults to `gamma_scale=0.0` (pass `gamma_scale=0.25` for scale-robust screening); `nt_label` accepts either a string or a list of control labels (e.g. `["non-targeting", "gene_desert"]`). For 100+ target genome-wide screens, set `compute_exact_perm=False` during screening and generate Layer 2 receipts on top hits.
-   - **Multiome (`run_multiome_peak_gene_cr2`):** Low-level API expects `(features, cells)` CSR for both RNA and ATAC (`SparseCSR.T.tocsr()`) and finite `peak_gc` (filter out alt-contig `NaN` GC peaks via `np.isfinite(peak_gc)`). Note that `auto_confounders=True` with `cell_states` residualizes out cell-state indicators (testing within-cell-type donor co-variation), whereas `auto_confounders=False` with explicit technical `W` retains cross-cell-type regulatory variation under donor CR2 SEs. For `500k+`-pair genome-wide scans, run with `n_bg_peaks=0` first and run `n_bg_peaks=100` on candidate genes, reporting `p_trans_z_cal` alongside `p_trans_emp`.
-9. **Proteomics & cross-cohort meta-analysis:**
-   - Input `intensity_df` is `log2` intensities (`proteins x samples`); keep `mnar=True` for clinical TMT/DIA dropout.
-   - If calling `quickmaffs.plugins.cross_cohort.run_tmt_plex_proteomics` directly, watch for mode-shift warnings or pass `normalization="mode"`.
-   - In `quickmaffs.plugins.cross_cohort.meta_analyze_cohorts`, include `"testable"` masks when available (if omitted, SEs `>= 5e5` are filtered automatically).
-10. **R helper conventions (`library(quickmaffs)`):**
-    - `quickmaffs_de()` accepts `matrix`/`data.frame` + `col_data` OR Bioconductor `DESeqDataSet` / `SummarizedExperiment` / `DGEList` directly, preserves R `factor` `relevel()` reference levels automatically, and returns a standard R `data.frame` with receipt metadata attached.
-    - Pin an explicit Python environment on HPC servers via `QUICKMAFFS_PYTHON=/path/to/python` or `quickmaffs_use_python("/path/to/python")`.
+   - Build sparse count matrices without SciPy via `quickmaffs.SparseCSR(data, indices, indptr, shape)` (or `SparseCSC`, `.T.tocsr()`, `.slice(rows=..., cols=...)`).
+   - `quickmaffs.design_from_formula(formula, meta_dict)` works directly on a plain `dict` of NumPy arrays; `res["summary"]` falls back to a column `dict` when `pandas` is absent.
+3. **Bulk RNA-seq, `eb_mode="auto"`, geometric `voom`+`TREAT`, and multi-contrast:**
+   - **Orientation:** `run_de(counts, X, contrast)` and `run_de_dataframe(counts_df, meta_df, ...)` expect **`(genes x samples)`** count matrices (`G x N`) and `(N x P)` design matrix `X`.
+   - `run_de()` defaults to `eb_mode="auto"` (selects Phipson-Smyth `robust_two_sided` on unclustered designs and `upward_safe` on genuinely clustered designs, with `d0_cap=50` and `[0.01, 100]` prior scale bounds). Tier-decoupled multi-contrast Kish arm leverage (with `2^-30` dyadic boundary snapping) guarantees `0.0`-ULP single-vs-joint contrast-set reproducibility when `add_pca_be=False`.
+   - Use `estimand="geometric"` (`run_log_wls_de`) for `log2`-CPM geometric fold changes, exact McCarthy-Smyth `TREAT` (`lfc_threshold > 0`), or sparse/zero-inflated low-count matrices (`zero_df_adjust=True` by default, masking exact-zero fitted cells from residual df; inspect per-gene residual df at `res["eb_info"]["df_residual"]` and moderated df at top-level `res["df_eff"]`).
+   - For pre-normalised continuous `log2` microarrays or continuous omics, use `quickmaffs.run_continuous_de(Y, X, contrast=..., c_huber="adaptive")` (or `run_proteomics_dataframe(..., mnar=False)` for DataFrame formulas).
+   - `contrast` and `contrasts` are mutually exclusive. Cast integer-coded batch columns (`batch = 1..5`) to strings before passing to formulas.
+   - Report both compositional (`p_comp`, `q_comp`) and scale-bounded (`p_scale`, `q_scale` at `gamma_scale=0.25`) results plus `gamma_star`. Respect `res["testable"]`; untestable SEs are `NaN` (untestable p-values are `NaN` in geometric mode and `1.0` in arithmetic mode).
+   - Opt into `norm_method="hodge", shrinkage="ash"` for strongly asymmetric bulk differential-expression shifts (`>= 30` testable genes, typically `N <= 300`).
+4. **Few-cluster repeated measures & TMT `GLMM-EB`:**
+   - Call `quickmaffs.glmm_eb.run_glmm_reml_eb(Y, X, contrast, cluster_id)` on `log2`-CPM or `log2` protein matrices (`G x N`, `NA`/`NaN` supported) for per-feature FWL-REML + stratified Phipson-Smyth EB + Kenward-Roger SE/df.
+   - Key return fields: `delta`, `se`, `df`, `t_stat`, `p_bh`, `q_bh`, `p_fwer`, `summary`.
+5. **Coupled-prior causal sensitivity (`quickmaffs.causal_sens.coupled_sensitivity_bounds`):**
+   - Required positional/per-gene inputs (length `G`): `theta` (short-fit effect), `rss_raw` (raw residual sum of squares), `contrast_info` (contrast quadratic form $c^T (X^T X)^{-1} c$), `df_residual` (residual df); plus short-fit EB prior `df_prior`, `s2_prior` and confounding parameters `a` ($R^2_{D \sim Z}$), `b` ($R^2_{Y \sim Z | D}$), `pi_z` (fraction of affected genes).
+   - **Always use `p_coupled_hi` (R: `p_bracket[, 2]`)** for conservative tail certification rather than a midpoint `p`.
+   - Summary mode (`panel_mode=False`) mathematically plateaus for `pi_z >= 0.5`; `panel_mode=True` uses sorted panel order statistics and gives tighter bounds than summary mode (though it can still plateau on symmetric/homogeneous RSS panels). Use `frontier=False` for fast genome-wide scans and `frontier=True` on candidate hits.
+6. **Post-selection count thinning & Besag-Clifford MC (`quickmaffs.thinning`):**
+   - Split raw counts via `thin_counts(Y, ...)` / `thin_csr(...)` (or Gaussian matrices via `thin_gaussian(...)`), discover clusters/trajectories on fold 0, and test on fold 1 (`selective_de(...)` or `thinned_bimodality(counts, arm, library_size, donor=..., draws=1000000, h_stop=20)`).
+   - **Orientation & minimum block size:** Python `thinned_bimodality` expects integer `(cells x genes)` counts and returns `p_perm`, `q_bh`, `q_by`, `p_welch`; native R `quickmaffs_thinned_bimodality_bc(counts, depth, arm, donor=...)` expects `(genes x cells)` counts and argument `depth=`. Each donor must belong to a single arm and have `>= 24` cells (or `>= 288` cells per arm when `donor=None`). Small orbits are enumerated exactly (`hits / assignments`); larger orbits use Besag-Clifford stopping (`h_stop=20`, `draws=1_000_000`, `p_min = 1/(draws + 1)`, proven super-uniform in `formal/QuickMAFFS/Theorem11_BesagCliffordExactness.lean`).
+7. **Spatial transcriptomics & Adjusted Empirical Likelihood (`quickmaffs.spatial_reml` & `run_spatial_anndata`):**
+   - Low-level spatial engines take **gene-by-cell `(G, N)`** `SparseCSR` or dense arrays; `run_spatial_anndata` takes cell-by-gene `(N, G)` in `adata.X`.
+   - For donor-level skewed-shock robustness, use `quickmaffs.spatial_reml.donor_el_test(effects, active_mask=..., inference="ael", adjust="BY")` (or `spatial_de(..., inference="ael")`). `effects` is `(G, D)` gene-by-donor; **`active_mask` is a 1-D length-`D` boolean donor mask** (not `G x D`); `adjust` accepts `"BY"` or `None` only (never `"BH"`), returning `p_el`, `q_by`, `effect`, `se`, `df`, `testable`. Prefer `inference="ael"` over unadjusted Owen EL when donor effects can be skewed or one-sided.
+   - On multi-FOV CosMx/Xenium cohorts, pass donor-nested FOV `section_ids`, convert pixel coordinates to microns, pass `background_covariate=cell_area`, and pin `OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1` during Nyström spectral runs.
+8. **Joint RNA + MNAR proteomics (`quickmaffs.joint_multiomic.run_joint_rna_prot`):**
+   - Uses exact analytic RNA conditioning, exact 1-D/2-D Cholesky-whitened AGHQ-21 for non-detect loading rank `<= 2`, and deterministic antithetic Sobol Student-`t_7` QMC-SNIS for rank `>= 3`.
+   - **Paired-mode required arguments:** pass `sample_ids=(ids_r, ids_p)`, `tissue=(tissue_r, tissue_p)`, `condition=(arm_r, arm_p)`, and RNA-protein slope `kappa` (scalar or length-`G`).
+   - Pass detection-probability-curve `dpc` as shape `(3, 1)` or `(3, N)` with rows `[a0, b0, p_max]` (where `logit(P_obs / p_max) = a0 + b0 * y`, typically `p_max = 1.0`; passing `0.0` in row 3 marks 0% detection and returns `status = 7`). `status == 0` indicates a valid testable fit; read discordant shift results from `estimate`, `se`, `df`, `p`, `q`, `df_raw`, `p_scale`, `q_scale`, `gamma_star`, `status`.
+   - Propagate calibration uncertainty via `kappa_se`, `dpc_cov` (packed 3-vector `[var_a, cov_ab, var_b]` or `(2, 2)` matrix, or `(3, n_groups)` per-group matrix), `dpc_group`, and `cal_df`. When supplying multi-group `dpc_cov` (`n_groups > 1`), you **must** also supply `dpc_group` unless `n_groups == n` (per-observation covariance, where `dpc_group` defaults to `0..n-1`; C, Python, and R fail closed for any other `n_groups > 1` without `dpc_group`). For small calibration panels (`n_cal <= 30`), supply feature-jackknife or bootstrap `dpc_cov`.
+9. **Cancer Mode, streaming `.h5ad`, survival, longitudinal, splicing, Perturb-seq, Multiome:**
+   - **Cancer Mode:** Run `confined_normal_guard()` first; retain `gamma_scale=0.25` unless measured `tms=` or `rnamp_fold=` is supplied; use `run_composition_controlled_de()` for stromal deconvolution.
+   - **Streaming `.h5ad`:** Use `x_key="raw/X"` for CELLxGENE raw counts, `mode="pseudobulk"` under severe mega-donor imbalance (`10x-50x`), and note `mode="manifold"` returns `p_global`/`p_omni`.
+   - **Survival & longitudinal:** Fine-Gray `status_col` is `0=censored, 1=primary, 2=competing`; set `tau2_fixed=0.0` when `H > 100` strata; pass `lme_robust="student_t", lme_df=4.0` for outlier-prone EHR labs and `LongitudinalTrajectoryEncoder` for leak-free CV.
+   - **Splicing / Perturb / Multiome:** Pass `intron_cluster_ids=` (features) and `donor_col=` (samples) to `run_splicing_counts`; pass `(features, cells)` CSR to `run_perturb_v4_cr2` and `run_multiome_peak_gene_cr2` (filtering non-finite `peak_gc`).
+10. **Zero-Python native R package (`library(quickmaffs)`):**
+    - Compiles directly from `r/src/` (C99/C++20, zero Python / zero `reticulate`). `quickmaffs_de()` accepts `matrix`/`data.frame` + `col_data` OR `DESeqDataSet` / `SummarizedExperiment` / `DGEList`.
+    - **Cross-language parity & R-vs-Python argument mappings:** All 19 `v1.1` low-level C99 R wrappers (`r/R/v20_native.R`) share the exact C99 kernels with Python and match Python to `<= 3.55e-15` max abs error across 333 numeric fields (bitwise `0.0` diff on `quickmaffs_glmm_eb_fit`, `quickmaffs_causal_sens_coupled`, `quickmaffs_spatial_donor_el`, and `quickmaffs_thinned_bimodality_bc`). Key R argument names where R differs from Python: `cluster=` (not `cluster_id=`), `depth=` (not `library_size=`), `el_mode="ael_bartlett_f"` (not `inference="ael"`; returns raw `$p_exact`, adjust in R via `p.adjust(res$p_exact, "BY")`), `panel=` (not `panel_mode=`), `winsor_lo`/`winsor_hi` (not `winsor_tail_p=`).
+    - **High-level `quickmaffs_de()` parity:** High-level R `quickmaffs_de()` defaults to `eb_mode = "auto"` (matching Python `run_de()`: Phipson-Smyth `robust_two_sided` EB + leverage-adjusted `c_huber` + small-`n` sample-weight guard on unclustered designs, `upward_safe` on clustered designs; pass `eb_mode = "upward_safe"` for strict `v1.0.0` unclustered behaviour).
 
 ---
 
-## Step 5: Export & Verify Base-R Math Receipts
+## Step 5: Export & Verify Base-R Math Receipts & Formal Proofs
 
-For headline discoveries in clustered workflows, export a Layer 2 Base-R verification receipt and verify its replay (`verify_r=True` when `Rscript` is on `PATH`, or `verify_r=False` for isolated Python replay):
+Export a Layer 2 vanilla Base-R verification receipt (`Rscript --vanilla`, zero CRAN/Bioconductor packages) for headline findings (`verify_r=True` when `Rscript` is on `PATH`, `verify_r=False` for isolated Python replay):
 
 ```python
-# Bulk / AnnData / Cancer Mode (pass contrast_name=... for multi-contrast fits and gene_ids=... if naming by gene)
 rec = quickmaffs.generate_bulk_feature_receipt(res, feature=0, counts=counts_df)
-
-# Spatial gradient / multi-df / L-R receipts
-rec_sp = quickmaffs.generate_spatial_gene_receipt(res_sp, feature="EPCAM")
-rec_lr = quickmaffs.generate_spatial_lr_receipt(res_lr, pair="COL1A1->ITGB1")  # also accepts feature=...
-
-# Proteomics / microarray receipts (auto-populates effect, se, df, p_param, q_val)
-rec_prot = quickmaffs.generate_proteomics_feature_receipt(res_prot, feature="MLH1")
-
-# Other modalities: generate_streaming_feature_receipt, generate_finegray_feature_receipt,
-# generate_splicing_feature_receipt, generate_perturb_feature_receipt, generate_multiome_pair_receipt,
-# or generic generate_feature_receipt(res["donor_evidence"], feature=...)
+# Other receipt generators:
+#   generate_spatial_gene_receipt, generate_spatial_lr_receipt,
+#   generate_proteomics_feature_receipt, generate_bridge_tmt_receipt,
+#   generate_glmm_receipt, generate_manifold_feature_receipt,
+#   generate_streaming_feature_receipt, generate_finegray_feature_receipt,
+#   generate_splicing_feature_receipt, generate_perturb_feature_receipt,
+#   generate_multiome_pair_receipt, generate_feature_receipt
 ver = quickmaffs.verify_receipt_replay(rec, verify_r=False)
+assert ver["verified"] is True
 print(quickmaffs.format_receipt_markdown(rec))
 print(quickmaffs.render_replay_r(rec))
 ```
 
 ```r
-# R (1-based index or feature name string; set verify_r = TRUE to execute Rscript live)
+# Native R (1-based index or feature name; set verify_r = TRUE to execute Rscript live)
 rec <- quickmaffs_receipt(res, feature = res$feature_id[1], verify_r = TRUE)
 cat(rec$replay_r)
 ```
 
-Key `FeatureMathReceipt` attributes: `feature_id`, `modality`, `n_donors`, `p_param`, `p_exact`, `donor_ledger` (list of `DonorLedgerRow` dataclass objects with `.donor_id`, `.orth_score`, `.influence_pct`), `verification_scope`, and `verifies_raw_estimator`.
-
-**Honest verification scope:** Always distinguish **Layer 1** (`audits/verify_all_receipts.py`, verifying raw-estimator math parity against textbook scripts and R) from **Layer 2** (`rec.verification_scope == "cluster_score_replay"`, `rec.verifies_raw_estimator == False`, where vanilla Base R independently verifies the exported cluster-score statistic, saddlepoint tail, and exact/Monte Carlo permutation counts when applicable; it does not refit the upstream GLM or partial-conjunction model from raw counts).
+- **Honest verification layers:** Distinguish **Layer 1** (`audits/verify_all_receipts.py` and `audits/verify_v20_r.py` in the source repository, verifying raw-estimator parity against textbook scripts and R), **Layer 2** (`FeatureMathReceipt`, vanilla Base-R replay of exported cluster-score / variance-ratio statistics), and **Formal Proofs** (`formal/QuickMAFFS/Theorem1..14.lean` in the source repository, 14 Lean 4 + Mathlib4 modules proving exact real-number/measure-theoretic theorems under standard axioms `[propext, Classical.choice, Quot.sound]`, zero `sorry`).

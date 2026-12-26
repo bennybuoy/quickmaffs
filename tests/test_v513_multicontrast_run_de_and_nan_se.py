@@ -476,6 +476,7 @@ def test_r1_p1_1_failed_firth_not_testable_in_multicontrast_and_omnibus():
             size_factors=np.ones(10),
             backend=bk,
             fast_moments=False,
+            eb_mode="upward_safe",
         )
         s = run_de(Y_bad, X, c, **kw)
         m = run_de(Y_bad, X, contrasts=[c, -c], **kw)
@@ -1030,10 +1031,11 @@ def test_r2_1_post_firth_is_separated_flip_and_quasi_sep_parity():
             size_factors=np.ones(10),
             backend=bk,
             fast_moments=False,
+            eb_mode="upward_safe",
         )
         s = run_de(Y, X, c, **kw)
         m = run_de(Y, X, contrasts=[c, -c], **kw)
-        mc = run_multicontrast_cr2(Y, X, np.vstack([c, -c]), **kw)
+        mc = run_multicontrast_cr2(Y, X, np.vstack([c, -c]), **{k: v for k, v in kw.items() if k != "eb_mode"})
 
         # Gene 0 is quasi-separated and Firth-converged (post-Firth pv drops <= 12):
         # exported is_separated keeps exact profile-deviance parity (~5.35e-6 vs wrong Wald ~0.0165)
@@ -1048,7 +1050,8 @@ def test_r2_1_post_firth_is_separated_flip_and_quasi_sep_parity():
 
         fit_q1 = dict(s["fit"])
         fit_q1["converged"] = np.array([False, True], dtype=bool)
-        mc_q1 = run_multicontrast_cr2(Y, X, c, fit=fit_q1, **kw)
+        kw_mc_q1 = {k: v for k, v in kw.items() if k != "eb_mode"}
+        mc_q1 = run_multicontrast_cr2(Y, X, c, fit=fit_q1, **kw_mc_q1)
         assert bool(mc_q1["contrast_testable"][0, 0]) is True
         assert bool(mc_q1["contrast_testable"][1, 0]) is False
         np.testing.assert_allclose(mc_q1["contrast_p_raw"][0, 0], s["p_comp"][0], rtol=1e-10, atol=1e-12)
@@ -1079,7 +1082,7 @@ def test_r2_2_missing_firth_converged_and_v6_fallback():
     Y_both = np.vstack([Y_bad, Y_ok])
     X = np.eye(2).repeat(5, axis=0)
     c = np.array([-1.0, 1.0], dtype=np.float64)
-    kw = dict(groups="pooled", use_sample_weights=False, size_factors=np.ones(10), fast_moments=False)
+    kw = dict(groups="pooled", use_sample_weights=False, size_factors=np.ones(10), fast_moments=False, eb_mode="upward_safe")
 
     backends = ["python", "native"] if nb.native_available() else ["python"]
     for bk in backends:
@@ -1087,7 +1090,8 @@ def test_r2_2_missing_firth_converged_and_v6_fallback():
         fit_no_fc = dict(s["fit"])
         fit_no_fc.pop("firth_converged", None)
 
-        m_pop = run_multicontrast_cr2(Y_both, X, np.vstack([c, -c]), fit=fit_no_fc, backend=bk, **kw)
+        kw_mc = {k: v for k, v in kw.items() if k != "eb_mode"}
+        m_pop = run_multicontrast_cr2(Y_both, X, np.vstack([c, -c]), fit=fit_no_fc, backend=bk, **kw_mc)
         assert bool(m_pop["contrast_testable"][0, 0]) is False
         assert float(m_pop["contrast_p_raw"][0, 0]) == 1.0
         assert bool(m_pop["testable"][0]) is False
@@ -1098,7 +1102,7 @@ def test_r2_2_missing_firth_converged_and_v6_fallback():
         # Also strip both is_separated and firth_converged (fully legacy custom fit dict)
         fit_legacy = dict(fit_no_fc)
         fit_legacy.pop("is_separated", None)
-        m_leg = run_multicontrast_cr2(Y_both, X, np.vstack([c, -c]), fit=fit_legacy, backend=bk, **kw)
+        m_leg = run_multicontrast_cr2(Y_both, X, np.vstack([c, -c]), fit=fit_legacy, backend=bk, **kw_mc)
         assert bool(m_leg["contrast_testable"][0, 0]) is False
         assert float(m_leg["contrast_p_raw"][0, 0]) == 1.0
         assert bool(m_leg["contrast_testable"][1, 0]) is True
@@ -1109,7 +1113,7 @@ def test_r2_2_missing_firth_converged_and_v6_fallback():
         assert bool(s_bd["testable"][0]) is False
         fit_bd_nofc = dict(s_bd["fit"])
         fit_bd_nofc.pop("firth_converged", None)
-        m_bd = run_multicontrast_cr2(Y_border, X, np.vstack([c, -c]), fit=fit_bd_nofc, backend=bk, **kw)
+        m_bd = run_multicontrast_cr2(Y_border, X, np.vstack([c, -c]), fit=fit_bd_nofc, backend=bk, **kw_mc)
         assert bool(m_bd["contrast_testable"][0, 0]) is False
         assert float(m_bd["contrast_p_raw"][0, 0]) == 1.0
         assert bool(m_bd["testable"][0]) is False
@@ -1130,7 +1134,7 @@ def test_r2_2_missing_firth_converged_and_v6_fallback():
         fit_q_strip = dict(s_q["fit"])
         fit_q_strip.pop("is_separated", None)
         fit_q_strip.pop("firth_converged", None)
-        m_q = run_multicontrast_cr2(Y_q, X_q, np.vstack([c_q, -c_q]), fit=fit_q_strip, backend=bk, **kw)
+        m_q = run_multicontrast_cr2(Y_q, X_q, np.vstack([c_q, -c_q]), fit=fit_q_strip, backend=bk, **kw_mc)
         assert bool(m_q["contrast_testable"][0, 0]) is True
         np.testing.assert_allclose(m_q["contrast_p_raw"][0, 0], s_q["p_comp"][0], rtol=1e-10, atol=1e-12)
         assert bool(m_q["contrast_testable"][1, 0]) is False
@@ -2081,6 +2085,7 @@ def test_r4_final_qa_p1_and_p2_regressions():
             size_factors=np.ones(10),
             backend=bk,
             fast_moments=False,
+            eb_mode="upward_safe",
         )
         s2 = run_de(Y_p2, X_p2, c_p2, **kw2)
         assert bool(s2["testable"][0]) is False
@@ -2088,7 +2093,7 @@ def test_r4_final_qa_p1_and_p2_regressions():
         f2 = dict(s2["fit"])
         f2.pop("is_separated", None)
         f2.pop("firth_converged", None)
-        m2 = run_multicontrast_cr2(Y_p2, X_p2, np.vstack([c_p2, -c_p2]), fit=f2, **kw2)
+        m2 = run_multicontrast_cr2(Y_p2, X_p2, np.vstack([c_p2, -c_p2]), fit=f2, **{k: v for k, v in kw2.items() if k != "eb_mode"})
         assert bool(m2["contrast_testable"][0, 0]) is False
         assert float(m2["contrast_p_raw"][0, 0]) == 1.0
         assert bool(m2["testable"][0]) is False

@@ -216,7 +216,7 @@ def _winsorized_log_f_moments(
     u = math.log(d1 / d2) + z
     log_1pu = np.logaddexp(0.0, u)
     log_pdf = log_norm + a * z - (a + b) * log_1pu
-    pdf = np.exp(np.clip(log_pdf, -745.0, 0.0))
+    pdf = np.exp(np.clip(log_pdf, -745.0, 700.0))
 
     int_z = float(np.sum(w * z * pdf))
     int_z2 = float(np.sum(w * z * z * pdf))
@@ -1050,16 +1050,21 @@ def _profile_hc2_variance_and_df(
             v_hc2 = float(np.sum((a_g * a_g) * (ug * ug) * inv_1mh))
 
             # Exact Bell-McCaffrey / Satterthwaite df = tr(A)^2 / tr(A^2)
-            # where A = M diag(g^2) M, g_i = a_i * sqrt(w_i / (1 - h_i)), M = I - H_hat
+            # where A = M diag(g^2) M, g_i = a_i * sqrt(w_i / (1 - h_i)), M = I - H_hat.
+            # Using H_hat = Z Z^T with Z = diag(sw) Q U Lambda^{-1/2} (N x F, Z^T Z = I_F):
+            #   tr(A) = sum_i d_i (1 - h_i)
+            #   tr(A^2) = sum_i d_i^2 (1 - h_i)^2 + (||Z^T diag(d) Z||_F^2 - sum_i d_i^2 h_i^2)
+            # O(N F^2 + F^3) time and O(N F) RAM (mathematically identical to dense N x N BB^T).
             sw = np.sqrt(np.maximum(wg, 0.0))
             g_w = a_g * sw * np.sqrt(inv_1mh)
-            H_hat = (QH_inv @ Q_full.T) * np.outer(sw, sw)
-            M = np.eye(n_samples, dtype=np.float64) - H_hat
-            # B = diag(g_w) @ M -> tr(A) = tr(B B^T) and tr(A^2) = ||B @ B^T||_F^2
-            B = g_w[:, None] * M
-            BBt = B @ B.T
-            tr_a = float(np.trace(BBt))
-            tr_a2 = float(np.sum(BBt * BBt))
+            d_w = g_w * g_w
+            Z = (sw[:, None] * Q_full) @ (vec / np.sqrt(eig)[None, :])
+            h_raw = np.sum(Z * Z, axis=1)
+            one_m_h = np.maximum(1.0 - h_raw, 0.0)
+            S_D = (Z.T * d_w[None, :]) @ Z
+            tr_a = float(np.sum(d_w * one_m_h))
+            off_sq = max(float(np.sum(S_D * S_D)) - float(np.sum((d_w * h_raw) ** 2)), 0.0)
+            tr_a2 = float(np.sum((d_w * one_m_h) ** 2)) + off_sq
             if tr_a > 0.0 and tr_a2 > 0.0:
                 v_model[g_k] = v_mod
                 r_hc2[g_k] = v_hc2 / v_mod
@@ -1104,12 +1109,14 @@ def _profile_hc2_variance_and_df(
 
         sw = np.sqrt(np.maximum(wg, 0.0))
         g_w = a_g * sw * np.sqrt(inv_1mh)
-        H_hat = (UH_inv @ U_sub.T) * np.outer(sw, sw)
-        M = np.eye(U_sub.shape[0], dtype=np.float64) - H_hat
-        B = g_w[:, None] * M
-        BBt = B @ B.T
-        tr_a = float(np.trace(BBt))
-        tr_a2 = float(np.sum(BBt * BBt))
+        d_w = g_w * g_w
+        Z = (sw[:, None] * U_sub) @ (vec / np.sqrt(eig)[None, :])
+        h_raw = np.sum(Z * Z, axis=1)
+        one_m_h = np.maximum(1.0 - h_raw, 0.0)
+        S_D = (Z.T * d_w[None, :]) @ Z
+        tr_a = float(np.sum(d_w * one_m_h))
+        off_sq = max(float(np.sum(S_D * S_D)) - float(np.sum((d_w * h_raw) ** 2)), 0.0)
+        tr_a2 = float(np.sum((d_w * one_m_h) ** 2)) + off_sq
         if tr_a > 0.0 and tr_a2 > 0.0:
             v_model[g_k] = v_mod
             r_hc2[g_k] = v_hc2 / v_mod
@@ -1147,12 +1154,14 @@ def _hc2_df_from_basis_weights(
     inv_1mh = 1.0 / (1.0 - h_diag)
     sw = np.sqrt(wn)
     g_w = a_g * sw * np.sqrt(inv_1mh)
-    H_hat = (UH_inv @ U.T) * np.outer(sw, sw)
-    M = np.eye(U.shape[0], dtype=np.float64) - H_hat
-    B = g_w[:, None] * M
-    BBt = B @ B.T
-    tr_a = float(np.trace(BBt))
-    tr_a2 = float(np.sum(BBt * BBt))
+    d_w = g_w * g_w
+    Z = (sw[:, None] * U) @ (vec / np.sqrt(eig)[None, :])
+    h_raw = np.sum(Z * Z, axis=1)
+    one_m_h = np.maximum(1.0 - h_raw, 0.0)
+    S_D = (Z.T * d_w[None, :]) @ Z
+    tr_a = float(np.sum(d_w * one_m_h))
+    off_sq = max(float(np.sum(S_D * S_D)) - float(np.sum((d_w * h_raw) ** 2)), 0.0)
+    tr_a2 = float(np.sum((d_w * one_m_h) ** 2)) + off_sq
     if np.isfinite(tr_a) and tr_a > 0.0 and np.isfinite(tr_a2) and tr_a2 > 0.0:
         return max((tr_a * tr_a) / tr_a2, 1.0)
     return float("nan")

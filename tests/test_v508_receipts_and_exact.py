@@ -670,7 +670,7 @@ def test_f14_deterministic_content_seal_and_tamper_detection(tmp_path: Path) -> 
     r1, rc1 = run_verify(quiet=True)
     r2, rc2 = run_verify(quiet=True)
     assert rc1 == 0 and rc2 == 0
-    assert r1["gates_passed"] == r1["gates_total"] == 18
+    assert r1["gates_passed"] == r1["gates_total"] == 21
 
     # Deterministic content seal identical across consecutive runs
     assert r1["content_seal_sha256"] == r2["content_seal_sha256"]

@@ -26,13 +26,10 @@ from quickmaffs.plugins.oncology import run_oncology_de
 
 
 def _find_rscript() -> str | None:
-    cand = shutil.which("Rscript")
-    if cand:
-        return cand
-    alt = Path("/mnt/ioDrive1/scalenb_specialists_env/bin/Rscript")
-    if alt.is_file() and os.access(alt, os.X_OK):
-        return str(alt)
-    return None
+    env_r = os.environ.get("QUICKMAFFS_RSCRIPT", "").strip()
+    if env_r and Path(env_r).is_file() and os.access(env_r, os.X_OK):
+        return env_r
+    return shutil.which("Rscript")
 
 
 def _simulate_bulk(

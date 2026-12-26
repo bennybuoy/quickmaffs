@@ -50,6 +50,9 @@ EXPECTED_NEW_GATE_IDS = [
     "multicontrast_htz_glq_invariance",
     "latent_cluster_and_tost_equivalence",
     "multiomic_wild_boot_and_subtypes",
+    "orthomulti_and_np_lfdr",
+    "confounding_v2_and_dispersion_receipt",
+    "bridge_tmt_and_glmm_overlap",
 ]
 
 
@@ -62,12 +65,12 @@ def _subprocess_env() -> dict[str, str]:
 
 
 def test_verify_gate_registry_and_exact_18_ids() -> None:
-    """All 12 legacy gates are preserved intact in order, followed by the 6 new Wave 1-3 gates."""
-    assert len(_VERIFY_GATES) == 18
+    """All 12 legacy gates are preserved intact in order, followed by the Wave 1-3 and v1.1.0 gates."""
+    assert len(_VERIFY_GATES) == 21
     gate_ids = [gid for gid, _, _ in _VERIFY_GATES]
     assert gate_ids[:12] == EXPECTED_LEGACY_GATE_IDS
     assert gate_ids[12:] == EXPECTED_NEW_GATE_IDS
-    assert len(set(gate_ids)) == 18
+    assert len(set(gate_ids)) == 21
 
     _check(True, "should not raise")
     with pytest.raises(AssertionError, match="custom failure"):
@@ -107,9 +110,9 @@ def test_run_verify_18_gates_seal_and_tamper_detection(tmp_path: Path) -> None:
     payload, rc = run_verify(out_path=str(out_json), quiet=True)
 
     assert payload["schema_version"] == VERIFY_SCHEMA_VERSION
-    assert payload["gates_total"] == 18
-    assert payload["gates_passed"] == 18
-    assert len(payload["gates"]) == 18
+    assert payload["gates_total"] == 21
+    assert payload["gates_passed"] == 21
+    assert len(payload["gates"]) == 21
     assert [g["id"] for g in payload["gates"]] == EXPECTED_LEGACY_GATE_IDS + EXPECTED_NEW_GATE_IDS
 
     for g in payload["gates"]:
@@ -172,8 +175,8 @@ def test_cli_verify_and_doctor_under_python_O(tmp_path: Path) -> None:
         check=False,
         timeout=60,
     )
-    assert "18 mathematical gates" in proc_ver.stdout
-    assert "18/18 gates PASSED" in proc_ver.stdout
+    assert "21 mathematical gates" in proc_ver.stdout
+    assert "21/21 gates PASSED" in proc_ver.stdout
     assert out_json.is_file()
 
     proc_seal = subprocess.run(
@@ -436,7 +439,7 @@ def test_portable_no_avx512_compile_zero_warnings(tmp_path: Path) -> None:
             capture_output=True,
             text=True,
             check=False,
-            timeout=120,
+            timeout=300,
         )
         assert proc.returncode == 0, f"{stem}.cpp portable build failed:\n{proc.stderr}"
         assert proc.stderr.strip() == "", f"{stem}.cpp emitted compiler output:\n{proc.stderr}"

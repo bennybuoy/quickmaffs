@@ -8,8 +8,15 @@ import warnings
 import numpy as np
 
 from .confounding import confounding_preflight_gate, pca_be_surrogate_factors
-from .huber_nb import fit_huber_nb_glm
-from .ihw import ihw_adjust, independent_abundance_covariate
+from .continuous import run_log_wls_de, treat_gamma_star
+from .eb import mccarthy_smyth_treat_p
+from .huber_nb import fit_huber_nb_glm, run_robust_eb_multicontrast
+from .ihw import (
+    compute_ortho_multi_features,
+    ihw_adjust,
+    independent_abundance_covariate,
+    np_lfdr_adjust,
+)
 from .inference import (
     adaptive_cauchy_shrinkage,
     bh_adjust,
@@ -17,7 +24,8 @@ from .inference import (
     efron_empirical_null,
     permutation_calibration_certificate,
 )
-from .multicontrast import detect_latent_clusters, run_multicontrast_cr2
+from .multicontrast import detect_latent_clusters
+from .native_backend import _validate_unit_ids
 from .hodge_gauge import (
     asymmetric_ash_shrink,
     pairwise_hodge_size_factors,
@@ -189,9 +197,6 @@ def _run_hodge_stage_b_for_contrast(
     fdr_method: str,
     size_factors: np.ndarray | None,
     cov_ihw: np.ndarray | None = None,
-    res_all_dg: np.ndarray | None = None,
-    W_all_dg: np.ndarray | None = None,
-    kurt_cache: dict[bytes, tuple[float, float]] | None = None,
 ) -> tuple[
     dict[str, object],
     np.ndarray,
@@ -206,10 +211,24 @@ def _run_hodge_stage_b_for_contrast(
     if c_arr.size == 0 or not np.all(np.isfinite(c_arr)):
         return fit_c, off, sf, gamma_scale_eff, None, cov_ihw
 
-    # Overflow/underflow-safe column equilibration of X_use and c_arr in log space so
+    # When identical cluster copies were collapsed by run_robust_eb_multicontrast, compute
+    # contrast loadings and Stage B offsets on the reduced unique rows and expand via
+    # _copy_expand so LAPACK SVD jitter on duplicate rows never breaks bitwise copy equality.
+    copy_keep_raw = fit_c.get("_copy_keep")
+    copy_expand_raw = fit_c.get("_copy_expand")
+    if copy_keep_raw is not None and copy_expand_raw is not None:
+        kh_c = np.asarray(copy_keep_raw, dtype=np.int64).reshape(-1)
+        exp_c = np.asarray(copy_expand_raw, dtype=np.int64).reshape(-1)
+        X_hodge = X_use[kh_c]
+    else:
+        kh_c = None
+        exp_c = None
+        X_hodge = X_use
+
+    # Overflow/underflow-safe column equilibration of X_hodge and c_arr in log space so
     # simultaneous (k * X, k * c) and per-column (X D, D c) rescalings leave (X_cu, c_cu, l_cu)
-    # strictly invariant and preserve (X_use^+)^T c == s_pre * l_cu identically.
-    col_peak = np.max(np.abs(X_use), axis=0)
+    # strictly invariant and preserve (X_hodge^+)^T c == s_pre * l_cu identically.
+    col_peak = np.max(np.abs(X_hodge), axis=0)
     nz = np.isfinite(col_peak) & (col_peak > 0.0)
     if not np.any(nz) or np.any((~nz) & (c_arr != 0.0)):
         return fit_c, off, sf, gamma_scale_eff, None, cov_ihw
@@ -218,11 +237,11 @@ def _run_hodge_stage_b_for_contrast(
     if not np.any(pos_c):
         return fit_c, off, sf, gamma_scale_eff, None, cov_ihw
 
-    X_cu = np.zeros_like(X_use, dtype=np.float64)
-    X_nz_pk = X_use[:, nz] / col_peak[nz][None, :]
+    X_cu = np.zeros_like(X_hodge, dtype=np.float64)
+    X_nz_pk = X_hodge[:, nz] / col_peak[nz][None, :]
     nz_unorm = np.linalg.norm(X_nz_pk, axis=0)
     X_cu[:, nz] = X_nz_pk / nz_unorm[None, :]
-    log_col_norm = np.zeros(X_use.shape[1], dtype=np.float64)
+    log_col_norm = np.zeros(X_hodge.shape[1], dtype=np.float64)
     log_col_norm[nz] = np.log(col_peak[nz]) + np.log(nz_unorm)
 
     log_ratios = np.log(np.abs(c_arr[pos_c])) - log_col_norm[pos_c]
@@ -250,24 +269,19 @@ def _run_hodge_stage_b_for_contrast(
     test_mask = np.asarray(fit_out["testable"], dtype=bool)
     n_test = int(np.count_nonzero(test_mask))
     if n_test >= 10:
-        if res_all_dg is not None and W_all_dg is not None and kurt_cache is not None:
-            tm_key = test_mask.tobytes()
-            cached_k = kurt_cache.get(tm_key)
-            if cached_k is None:
-                cached_k = signal_free_kurtosis_and_geff(
-                    res_all_dg[:, test_mask], W_all_dg[:, test_mask], X_use
-                )
-                kurt_cache[tm_key] = cached_k
-            kappa4_d, geff_ratio = cached_k
+        beta_mat = np.asarray(fit_out["beta"], dtype=np.float64)
+        phi_g = np.asarray(fit_out["phi_group"], dtype=np.float64)
+        eta_t = np.clip(beta_mat[test_mask] @ X_use.T + off_out[None, :], -25.0, 25.0)
+        mu_t = np.exp(eta_t)
+        phi_t = _phi_by_sample(phi_g, fit_out.get("groups_effective"), test_mask)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            res_dg = ((Y[test_mask] - mu_t) / np.maximum(mu_t, 1e-12)).T
+            W_dg = (mu_t / np.maximum(1.0 + phi_t * mu_t, 1e-12)).T
+        keep_h_k = fit_out.get("_copy_keep")
+        if keep_h_k is not None:
+            kh = np.asarray(keep_h_k, dtype=np.int64).reshape(-1)
+            kappa4_d, geff_ratio = signal_free_kurtosis_and_geff(res_dg[kh], W_dg[kh], X_use[kh])
         else:
-            beta_mat = np.asarray(fit_out["beta"], dtype=np.float64)
-            phi_g = np.asarray(fit_out["phi_group"], dtype=np.float64)
-            eta_t = np.clip(beta_mat[test_mask] @ X_use.T + off_out[None, :], -25.0, 25.0)
-            mu_t = np.exp(eta_t)
-            phi_t = _phi_by_sample(phi_g, fit_out.get("groups_effective"), test_mask)
-            with np.errstate(divide="ignore", invalid="ignore"):
-                res_dg = ((Y[test_mask] - mu_t) / np.maximum(mu_t, 1e-12)).T
-                W_dg = (mu_t / np.maximum(1.0 + phi_t * mu_t, 1e-12)).T
             kappa4_d, geff_ratio = signal_free_kurtosis_and_geff(res_dg, W_dg, X_use)
     else:
         kappa4_d, geff_ratio = 0.0, 1.0
@@ -276,7 +290,7 @@ def _run_hodge_stage_b_for_contrast(
     # which holds iff 1_N^T l_cu == 0 (in which case v_dir_unit = l_cu / ptp(l_cu) is already
     # mean-zero with unit span and satisfies l^T v_dir_unit == c_scale identically).
     is_gauge_centered = (
-        abs(float(np.sum(l_cu))) <= 1e-10 * math.sqrt(float(X_use.shape[0]) * l_cu_norm2)
+        abs(float(np.sum(l_cu))) <= 1e-10 * math.sqrt(float(X_hodge.shape[0]) * l_cu_norm2)
     )
 
     stage_b: dict[str, object] | None = None
@@ -310,21 +324,30 @@ def _run_hodge_stage_b_for_contrast(
                 geff_ratio,
                 x1_span=x1_span_unit,
                 pair_pi0_median=float(hodge_info["pair_pi0_median"]),
+                use_native=(str(backend).lower() != "python"),
             )
             delta_unit = float(sb_unit["delta_c"])
             stage_b_refit_ran = False
             if abs(delta_unit) * x1_span_unit > 1e-5:
                 stage_b_refit_ran = True
-                off_new = off_out - delta_unit * v_dir_unit
-                off_new = off_new - float(np.mean(off_new))
-                off_out = off_new
-                sf_out = np.exp(np.clip(off_out, -50.0, 50.0))
-                sf_out = sf_out / float(np.exp(np.mean(np.log(sf_out))))
-                fit_out = fit_huber_nb_glm(
+                if kh_c is not None and exp_c is not None:
+                    off_red = off_out[kh_c] - delta_unit * v_dir_unit
+                    off_red = off_red - float(np.mean(off_red))
+                    off_out = off_red[exp_c]
+                    sf_red = np.exp(np.clip(off_red, -50.0, 50.0))
+                    sf_red = sf_red / float(np.exp(np.mean(np.log(sf_red))))
+                    sf_out = sf_red[exp_c]
+                else:
+                    off_new = off_out - delta_unit * v_dir_unit
+                    off_new = off_new - float(np.mean(off_new))
+                    off_out = off_new
+                    sf_out = np.exp(np.clip(off_out, -50.0, 50.0))
+                    sf_out = sf_out / float(np.exp(np.mean(np.log(sf_out))))
+                fit_out = run_robust_eb_multicontrast(
                     counts=Y,
                     X=X_use,
                     log_offset=off_out,
-                    contrast=c_arr,
+                    contrasts=c_arr,
                     groups=refit_groups,
                     clusters=clusters,
                     c_huber=c_huber,
@@ -337,7 +360,7 @@ def _run_hodge_stage_b_for_contrast(
                     n_threads=n_threads,
                     fast_moments=fast_moments,
                     backend=backend,
-                )
+                )["fit"]
                 test_mask2 = np.asarray(fit_out["testable"], dtype=bool)
                 if int(np.count_nonzero(test_mask2)) >= 10:
                     beta_mat2 = np.asarray(fit_out["beta"], dtype=np.float64)
@@ -348,7 +371,12 @@ def _run_hodge_stage_b_for_contrast(
                     with np.errstate(divide="ignore", invalid="ignore"):
                         res_dg2 = ((Y[test_mask2] - mu_t2) / np.maximum(mu_t2, 1e-12)).T
                         W_dg2 = (mu_t2 / np.maximum(1.0 + phi_t2 * mu_t2, 1e-12)).T
-                    kappa4_d, geff_ratio = signal_free_kurtosis_and_geff(res_dg2, W_dg2, X_use)
+                    keep_h_k2 = fit_out.get("_copy_keep")
+                    if keep_h_k2 is not None:
+                        kh2 = np.asarray(keep_h_k2, dtype=np.int64).reshape(-1)
+                        kappa4_d, geff_ratio = signal_free_kurtosis_and_geff(res_dg2[kh2], W_dg2[kh2], X_use[kh2])
+                    else:
+                        kappa4_d, geff_ratio = signal_free_kurtosis_and_geff(res_dg2, W_dg2, X_use)
                 if fdr_method == "ihw":
                     cov_ihw_out = _compute_cov_ihw(
                         Y, sf_out, None, size_factors, off_out, sf_out
@@ -379,7 +407,9 @@ def _run_hodge_stage_b_for_contrast(
                 stage_b["modes"] = scaled_modes
 
     # Propagate Stage A donor-shared Sigma_gamma / G_eff AND Stage B safe between-mode variance
-    Sigma_g = np.asarray(hodge_info["Sigma_gamma"], dtype=np.float64) / max(geff_ratio, 1e-4)
+    Sigma_g_full = np.asarray(hodge_info["Sigma_gamma"], dtype=np.float64)
+    Sigma_g_base = Sigma_g_full[np.ix_(kh_c, kh_c)] if kh_c is not None else Sigma_g_full
+    Sigma_g = Sigma_g_base / max(geff_ratio, 1e-4)
     var_stage_a_cu = max(float(l_cu @ Sigma_g @ l_cu), 0.0)
     var_stage_a_nat = (var_stage_a_cu * s_pre) * s_pre
     sd_a_nat = math.sqrt(var_stage_a_cu) * s_pre
@@ -423,8 +453,11 @@ def _finalize_contrast_outputs(
     mu_scale_shift: float,
     lfc_threshold: float,
     fdr_method: str,
+    ortho_multi: str = "auto",
     ihw_alpha_f: float,
     cov_ihw: np.ndarray | None,
+    log_offset_eff: np.ndarray | None = None,
+    clusters: np.ndarray | None = None,
     shrink_mode: str,
     n_threads: int,
     backend: str,
@@ -433,16 +466,244 @@ def _finalize_contrast_outputs(
     p_comp = np.asarray(fit_c["p_raw"], dtype=np.float64)
     testable = np.asarray(fit_c["testable"], dtype=bool)
     t_stat = np.asarray(fit_c["t_stat"], dtype=np.float64)
+    df_eff = np.asarray(fit_c["df_eff"], dtype=np.float64)
     sc, gamma_star = scale_propagate_from_fit(
         fit_c, Y, X_use, c_vec, gamma_scale_eff, mu_scale_shift, lfc_threshold, n_threads
     )
+    tau_f = float(lfc_threshold)
+    # Pure unshifted compositional profile-blended SE (mu_scale_shift=0):
+    # strictly independent of mu_scale_shift, continuous as tau->0+ and gamma_scale->0+,
+    # and identical to sc["se_comp_log2"] whenever mu_scale_shift == 0.
+    lfc_raw_tr = np.asarray(fit_c["lfc_log2"], dtype=np.float64)
+    se_raw_tr = np.asarray(fit_c["se_log2"], dtype=np.float64)
+    use_p = testable & np.isfinite(t_stat) & (t_stat != 0.0) & (lfc_raw_tr != 0.0) & (se_raw_tr > 0.0)
+    se_null_p = np.divide(np.abs(lfc_raw_tr), np.abs(t_stat), out=se_raw_tr.copy(), where=use_p)
+    prof_p = use_p & (se_null_p < se_raw_tr * (1.0 - 1e-6))
+    se_comp_pure = se_raw_tr.copy()
+    if math.isfinite(tau_f) and tau_f > 0.0:
+        if np.any(prof_p):
+            d0_p = np.maximum(np.abs(lfc_raw_tr[prof_p]) - tau_f, 0.0)
+            frac_0 = np.minimum(1.0, d0_p / np.abs(lfc_raw_tr[prof_p]))
+            se_comp_pure[prof_p] = np.exp(
+                (1.0 - frac_0) * np.log(se_raw_tr[prof_p]) + frac_0 * np.log(se_null_p[prof_p])
+            )
+    else:
+        se_comp_pure[use_p] = se_null_p[use_p]
+
+    if math.isfinite(tau_f) and tau_f > 0.0:
+        # Exact McCarthy & Smyth (2009) composite-null TREAT on BOTH p_comp and p_scale.
+        se_comp_scale = np.asarray(sc["se_comp_log2"], dtype=np.float64)
+        tr_ok_comp = (
+            testable
+            & np.isfinite(lfc_raw_tr)
+            & np.isfinite(se_comp_pure)
+            & (se_comp_pure >= 0.0)
+            & (se_comp_pure < 5e5)
+            & np.isfinite(df_eff)
+            & (df_eff > 0.0)
+        )
+        tr_ok = (
+            testable
+            & np.isfinite(lfc_raw_tr)
+            & np.isfinite(se_comp_scale)
+            & (se_comp_scale >= 0.0)
+            & (se_comp_scale < 5e5)
+            & np.isfinite(df_eff)
+            & (df_eff > 0.0)
+        )
+        p_comp = p_comp.copy()
+        if np.any(tr_ok_comp):
+            p_comp[tr_ok_comp] = np.asarray(
+                mccarthy_smyth_treat_p(
+                    lfc_raw_tr[tr_ok_comp],
+                    se_comp_pure[tr_ok_comp],
+                    df_eff[tr_ok_comp],
+                    lfc_threshold=tau_f,
+                    gamma_scale=0.0,
+                    mu_scale_shift=0.0,
+                    n_threads=n_threads,
+                    use_native=(str(backend).lower() != "python"),
+                ),
+                dtype=np.float64,
+            )
+        if np.any(tr_ok):
+            p_sc_old = np.asarray(sc["p_scale"], dtype=np.float64)
+            p_sc_new = p_sc_old.copy()
+            theta_tr = lfc_raw_tr + float(mu_scale_shift)
+            crossed_tr = (
+                tr_ok
+                & (lfc_raw_tr != 0.0)
+                & (np.sign(theta_tr) != np.sign(lfc_raw_tr))
+                & np.isfinite(theta_tr)
+            )
+            neutral_crossed = np.zeros(lfc_raw_tr.shape, dtype=bool)
+            if np.any(crossed_tr) and np.isfinite(gamma_scale_eff):
+                from ._design import explicit_intercept, unbounded_contrast
+
+                x_d, c_d, _ = explicit_intercept(
+                    np.asarray(X_use, dtype=np.float64), np.asarray(c_vec, dtype=np.float64)
+                )
+                const_d = np.flatnonzero((x_d == x_d[0]).all(axis=0) & (x_d[0] != 0))
+                if const_d.size:
+                    j_c = const_d[0]
+                    sh_d = np.where(np.ptp(x_d, axis=0) > 0, x_d.min(axis=0), 0.0)
+                    c_d = c_d - c_d[j_c] * sh_d / x_d[0, j_c]
+                    x_d = x_d - sh_d
+                sc_d = np.max(np.abs(x_d), axis=0)
+                sc_d[sc_d == 0] = 1.0
+                x_d, c_d = x_d / sc_d, c_d / sc_d
+                u_d, s_d, vt_d = np.linalg.svd(x_d, full_matrices=False)
+                kp_d = s_d > s_d.max(initial=0.0) * np.finfo(float).eps * max(x_d.shape)
+                q_d = u_d[:, kp_d]
+                dual_d = (vt_d[kp_d] @ c_d) / s_d[kp_d]
+                for g_i in np.flatnonzero(crossed_tr):
+                    row_g = Y[g_i : g_i + 1]
+                    vals_g = row_g.toarray().ravel() if hasattr(row_g, "toarray") else np.asarray(row_g).ravel()
+                    neutral_crossed[g_i] = unbounded_contrast(
+                        q_d, vals_g > 0, float(np.sign(lfc_raw_tr[g_i])) * dual_d
+                    )
+            sc_ok = tr_ok & (~neutral_crossed) & np.isfinite(p_sc_old)
+            if np.any(sc_ok):
+                if gamma_scale_eff == 0.0 and float(mu_scale_shift) == 0.0:
+                    p_sc_new[sc_ok] = p_comp[sc_ok]
+                else:
+                    p_sc_new[sc_ok] = np.asarray(
+                        mccarthy_smyth_treat_p(
+                            lfc_raw_tr[sc_ok],
+                            se_comp_scale[sc_ok],
+                            df_eff[sc_ok],
+                            lfc_threshold=tau_f,
+                            gamma_scale=gamma_scale_eff,
+                            mu_scale_shift=mu_scale_shift,
+                            n_threads=n_threads,
+                            use_native=(str(backend).lower() != "python"),
+                        ),
+                        dtype=np.float64,
+                    )
+            p_sc_new[neutral_crossed] = 1.0
+            sc = dict(sc)
+            sc["p_scale"] = p_sc_new
+            # Recompute gamma_star using exact McCarthy-Smyth TREAT breakpoint
+            gs_new = np.asarray(gamma_star, dtype=np.float64).copy()
+            gs_new[neutral_crossed] = 0.0
+            if np.any(sc_ok):
+                gs_new[sc_ok] = treat_gamma_star(
+                    lfc_raw_tr[sc_ok],
+                    se_comp_scale[sc_ok],
+                    df_eff[sc_ok],
+                    lfc_threshold=tau_f,
+                    mu_scale_shift=float(mu_scale_shift),
+                    n_threads=n_threads,
+                    use_native=(str(backend).lower() != "python"),
+                )
+            gamma_star = gs_new
+    ihw_info: dict[str, object] | None = None
+    np_lfdr_info: dict[str, object] | None = None
+    ortho_multi_info: dict[str, object] | None = None
+    use_np = (fdr_method == "np_lfdr") or (fdr_method == "bh" and ortho_multi == "on")
+
     if fdr_method == "ihw":
         assert cov_ihw is not None
         ihw_comp = ihw_adjust(p_comp, cov_ihw, alpha=ihw_alpha_f, testable=testable)
         ihw_scale = ihw_adjust(sc["p_scale"], cov_ihw, alpha=ihw_alpha_f, testable=testable)
         q_comp = ihw_comp["q_ihw"]
         q_scale = ihw_scale["q_ihw"]
-        ihw_info: dict[str, object] | None = {"comp": ihw_comp, "scale": ihw_scale}
+        ihw_info = {"comp": ihw_comp, "scale": ihw_scale}
+    elif use_np:
+        row_valid_om = np.all(np.isfinite(Y) & (Y >= 0.0), axis=1)
+        if log_offset_eff is not None:
+            _off_om = np.asarray(log_offset_eff, dtype=np.float64)
+            if _off_om.ndim == 2 and _off_om.shape == Y.shape:
+                row_valid_om = row_valid_om & np.all(np.isfinite(_off_om), axis=1)
+            elif _off_om.ndim == 1 and _off_om.shape == (Y.shape[1],) and not np.all(np.isfinite(_off_om)):
+                row_valid_om[:] = False
+        om_feat = compute_ortho_multi_features(
+            Y,
+            X_use,
+            c_vec,
+            log_offset=log_offset_eff,
+            clusters=clusters,
+            valid_mask=row_valid_om,
+            ortho_multi=ortho_multi,
+        )
+        if fdr_method == "bh" and not bool(om_feat["active"]):
+            # Exact 0.0-ULP no-op on 2-group contrasts (and 2-group + nuisance designs)
+            q_comp = np.where(
+                (~testable) & np.isfinite(p_comp),
+                1.0,
+                bh_adjust(np.where(testable, p_comp, np.nan)),
+            )
+            q_scale = np.where(
+                (~testable) & np.isfinite(sc["p_scale"]),
+                1.0,
+                bh_adjust(np.where(testable, sc["p_scale"], np.nan)),
+            )
+            ortho_multi_info = {
+                "active": False,
+                "r_aux": 0,
+                "ortho_overlap": False,
+                "max_beta_norm": 0.0,
+                "null_budget": 1.0,
+                "directional_active": False,
+                "mode": ortho_multi,
+            }
+        else:
+            lfc_raw_np = np.asarray(fit_c["lfc_log2"], dtype=np.float64)
+            if math.isfinite(tau_f) and tau_f > 0.0:
+                with np.errstate(divide="ignore", invalid="ignore"):
+                    t_comp_np = np.where(
+                        testable,
+                        np.sign(lfc_raw_np) * np.maximum(np.abs(lfc_raw_np) - tau_f, 0.0)
+                        / np.maximum(se_comp_pure, 1e-12),
+                        0.0,
+                    )
+            else:
+                t_comp_np = t_stat
+            np_comp = np_lfdr_adjust(
+                t_comp_np,
+                df_eff,
+                p_comp,
+                blind_se=om_feat["blind_se"],
+                covariates=om_feat["cov_base"],
+                ortho_U=om_feat["U"],
+                ortho_valid=om_feat["om_valid"],
+                alpha=ihw_alpha_f,
+                high_disp=float(om_feat["high_disp"]),
+                testable=testable,
+            )
+            lfc_adj = np.asarray(sc["lfc_adjusted_log2"], dtype=np.float64)
+            se_tot = np.asarray(sc["se_total_log2"], dtype=np.float64)
+            with np.errstate(divide="ignore", invalid="ignore"):
+                t_scale = np.where(
+                    testable,
+                    np.sign(lfc_adj) * np.maximum(np.abs(lfc_adj) - float(lfc_threshold), 0.0)
+                    / np.maximum(se_tot, 1e-12),
+                    0.0,
+                )
+            np_scale = np_lfdr_adjust(
+                t_scale,
+                df_eff,
+                sc["p_scale"],
+                blind_se=om_feat["blind_se"],
+                covariates=om_feat["cov_base"],
+                ortho_U=om_feat["U"],
+                ortho_valid=om_feat["om_valid"],
+                alpha=ihw_alpha_f,
+                high_disp=float(om_feat["high_disp"]),
+                testable=testable,
+            )
+            q_comp = np.where((~testable) & np.isfinite(p_comp), 1.0, np_comp["q_np"])
+            q_scale = np.where((~testable) & np.isfinite(sc["p_scale"]), 1.0, np_scale["q_np"])
+            np_lfdr_info = {"comp": np_comp, "scale": np_scale}
+            ortho_multi_info = {
+                "active": bool(om_feat["active"]),
+                "r_aux": int(om_feat["r_aux"]),
+                "ortho_overlap": bool(om_feat["ortho_overlap"]),
+                "max_beta_norm": float(np_comp["max_beta_norm"]),
+                "null_budget": float(np_comp["null_budget"]),
+                "directional_active": bool(np_comp["directional_active"]),
+                "mode": ortho_multi,
+            }
     else:
         q_comp = np.where(
             (~testable) & np.isfinite(p_comp),
@@ -454,7 +715,6 @@ def _finalize_contrast_outputs(
             1.0,
             bh_adjust(np.where(testable, sc["p_scale"], np.nan)),
         )
-        ihw_info = None
 
     if shrink_mode == "ash":
         ash = asymmetric_ash_shrink(
@@ -500,7 +760,7 @@ def _finalize_contrast_outputs(
     emp_null = efron_empirical_null(p_comp, fit_c["lfc_log2"], testable=testable, n_threads=n_threads)
     lfc_shrunk_out = np.where(testable | (~np.isfinite(p_comp)), shrink["lfc_shrunk_log2"], 0.0)
     # Surface untestable standard errors cleanly as NaN (internal fit['se_log2'] preserves sentinel)
-    se_comp_out = np.where(testable, sc["se_comp_log2"], np.nan)
+    se_comp_out = np.where(testable, se_comp_pure, np.nan)
     se_total_out = np.where(testable, sc["se_total_log2"], np.nan)
     return {
         "lfc_log2": sc["lfc_adjusted_log2"],
@@ -515,6 +775,8 @@ def _finalize_contrast_outputs(
         "p_scale": sc["p_scale"],
         "q_scale": q_scale,
         "ihw_info": ihw_info,
+        "np_lfdr_info": np_lfdr_info,
+        "ortho_multi_info": ortho_multi_info,
         "s_value": shrink["s_value"],
         "lfsr": shrink.get("lfsr", shrink["s_value"]),
         "gamma_scale": gamma_scale_eff,
@@ -551,27 +813,72 @@ def run_de(
     size_factors: np.ndarray | None = None,
     negative_control_mask: np.ndarray | None = None,
     unorthogonalize: bool = False,
-    eb_mode: str = "upward_safe",
+    eb_mode: str = "auto",
     allow_underdispersion: bool = False,
     fdr_method: str = "bh",
     ihw_alpha: float = 0.05,
     check_latent_clusters: bool | str = "auto",
     shrinkage: str = "cauchy",
     contrasts: np.ndarray | Mapping[str, np.ndarray] | None = None,
+    ortho_multi: str = "auto",
+    min_df_perp: int = 20,
+    estimand: str = "arithmetic",
 ) -> dict[str, object]:
     """Run differential expression with diagnostics and calibration.
 
     Accepts either a single 1-D ``contrast`` vector of length ``F`` or a multi-contrast
     specification via ``contrasts`` (or a 2-D ``(Q, F)`` matrix / ``dict[str, 1-D vec]``
-    passed to ``contrast``). In multi-contrast mode, normalization, preflight diagnostics,
-    dispersion estimation, Huberized NB IRLS, and shared CR2 sandwich caches are computed
-    once and reused across all ``Q`` contrasts with full scale propagation, IHW/BH FDR,
-    shrinkage, and Stage B Hodge refinement per contrast.
+    passed to ``contrast``). The default ``eb_mode="auto"`` uses robust two-sided
+    moderation for independent samples and upward-only moderation for repeated
+    clusters. Contrasts share an IRLS fit only when their fitting options agree.
+
+    With add_pca_be=True, skip factor estimation below min_df_perp residual
+    degrees of freedom (default 20, zero disables the guard). For estimated
+    alignment uncertainty use run_de_cross_fitted_pcabe with joint_fisher=True.
 
     Size factors specify relative exposures. Their log offsets are centered
     across samples. An explicit log_offset is used in its supplied units.
     """
     from ._identifiers import _offset_row_fingerprint, _raw_scalar_tuple, _unique_str_labels
+
+    if not isinstance(estimand, str) or estimand.strip().lower() not in ("arithmetic", "geometric"):
+        raise ValueError(f"estimand must be 'arithmetic' or 'geometric', got {estimand!r}.")
+    tau_chk = float(lfc_threshold)
+    if (not math.isfinite(tau_chk)) or tau_chk < 0.0:
+        raise ValueError(f"lfc_threshold must be finite and >= 0.0, got {lfc_threshold!r}.")
+    estimand_mode = estimand.strip().lower()
+    if estimand_mode == "geometric":
+        if str(fdr_method).strip().lower() == "ihw":
+            raise ValueError(
+                "estimand='geometric' supports fdr_method='bh' or 'np_lfdr' (with ortho_multi='on'/'auto'); "
+                "fdr_method='ihw' is supported on estimand='arithmetic'."
+            )
+        if bool(add_pca_be):
+            raise ValueError("add_pca_be=True is supported on estimand='arithmetic', not estimand='geometric'.")
+        if negative_control_mask is not None or anchor_mask is not None:
+            raise ValueError("negative_control_mask/anchor_mask are supported on estimand='arithmetic', not estimand='geometric'.")
+        if str(shrinkage).strip().lower() == "ash":
+            raise ValueError("shrinkage='ash' is supported on estimand='arithmetic', not estimand='geometric'.")
+        counts_geom = counts.toarray() if hasattr(counts, "toarray") else counts
+        nm_geom = "tmm" if str(norm_method).strip().lower() in ("unbiased", "tmm") else str(norm_method).strip().lower()
+        return run_log_wls_de(
+            counts=np.asarray(counts_geom, dtype=np.float64),
+            X=np.asarray(X, dtype=np.float64),
+            contrast=contrast,
+            contrasts=contrasts,
+            clusters=clusters,
+            norm_method=nm_geom,
+            size_factors=size_factors,
+            log_offset=log_offset,
+            c_huber=("adaptive" if c_huber == 1.8 else c_huber),
+            lfc_threshold=lfc_threshold,
+            gamma_scale=gamma_scale,
+            mu_scale_shift=mu_scale_shift,
+            fdr_method=str(fdr_method).strip().lower(),
+            ortho_multi=ortho_multi,
+            ihw_alpha=ihw_alpha,
+            n_threads=n_threads,
+        )
 
     _is_df_counts = hasattr(counts, "iloc") and hasattr(counts, "index") and hasattr(counts, "columns")
     _df_gene_ids_raw = _raw_scalar_tuple(counts.index) if _is_df_counts else None
@@ -584,6 +891,16 @@ def run_de(
         raise ValueError("Counts require at least one sample and one design row per sample.")
     if not np.all(np.isfinite(X_use)):
         raise ValueError("Design matrix X must contain only finite values (no NaN or Inf).")
+    if Y.size > 0:
+        bad_y = (~np.isfinite(Y)) | (Y < 0.0)
+        if bool(np.any(bad_y)):
+            n_bad_rows = int(np.sum(np.any(bad_y, axis=1)))
+            warnings.warn(
+                f"counts Y contains negative or non-finite values in {n_bad_rows} of {Y.shape[0]} "
+                f"row(s); affected rows will be masked as testable=False.",
+                UserWarning,
+                stacklevel=2,
+            )
 
     is_multi, c_parsed, contrast_names = _parse_run_de_contrasts(
         contrast, contrasts, X_use.shape[1]
@@ -609,15 +926,23 @@ def run_de(
     if negative_control_mask is not None:
         from ._identifiers import _validate_bool_mask
         nc_full = _validate_bool_mask(negative_control_mask, "negative_control_mask", Y.shape[0])
-    if eb_mode not in ("upward_safe", "two_sided", "matrix_eb"):
+    eb_mode_auto = eb_mode == "auto"
+    if eb_mode not in ("auto", "upward_safe", "two_sided", "robust_two_sided", "matrix_eb"):
         raise ValueError(
-            f"eb_mode must be 'upward_safe', 'two_sided', or 'matrix_eb', got {eb_mode!r}."
+            f"eb_mode must be 'auto', 'upward_safe', 'two_sided', 'robust_two_sided', or 'matrix_eb', got {eb_mode!r}."
         )
     if not isinstance(allow_underdispersion, (bool, np.bool_)):
         raise TypeError(f"allow_underdispersion must be a bool, got {type(allow_underdispersion).__name__}.")
     allow_underdispersion = bool(allow_underdispersion)
-    if not isinstance(fdr_method, str) or fdr_method not in ("bh", "ihw"):
-        raise ValueError(f"fdr_method must be 'bh' or 'ihw', got {fdr_method!r}.")
+    if not isinstance(fdr_method, str) or fdr_method not in ("bh", "ihw", "np_lfdr"):
+        raise ValueError(f"fdr_method must be 'bh', 'ihw', or 'np_lfdr', got {fdr_method!r}.")
+    if not isinstance(ortho_multi, str) or ortho_multi not in ("off", "auto", "on"):
+        raise ValueError(f"ortho_multi must be 'off', 'auto', or 'on', got {ortho_multi!r}.")
+    if fdr_method == "ihw" and ortho_multi == "on":
+        raise ValueError(
+            "ortho_multi='on' cannot be combined with fdr_method='ihw'; "
+            "use fdr_method='np_lfdr' or fdr_method='bh'."
+        )
     if isinstance(ihw_alpha, (bool, np.bool_, str, bytes)):
         raise ValueError(f"ihw_alpha must be a float strictly in (0, 1), got {ihw_alpha!r}.")
     try:
@@ -660,13 +985,45 @@ def run_de(
     elif nm == "mode":
         sf = mode_size_factors(Y)
     elif nm == "hodge":
-        hodge_info = pairwise_hodge_size_factors(
-            Y,
-            X=X_use,
-            n_threads=n_threads,
-            use_native=(backend != "python"),
-        )
-        sf = np.asarray(hodge_info["size_factors"], dtype=np.float64)
+        keep_h, inv_h = None, None
+        if clusters is not None:
+            cl_h = _validate_unit_ids(clusters, "clusters")
+            _, cl_h_inv, cl_h_cnt = np.unique(cl_h, return_inverse=True, return_counts=True)
+            if int(cl_h_cnt.size) < int(Y.shape[1]) and int(np.gcd.reduce(cl_h_cnt)) > 1:
+                from ._nb_copies import _classes, _selection
+
+                valid_h = np.all(np.isfinite(Y) & (Y >= 0.0), axis=1)
+                h_fields = [cl_h_inv, X_use]
+                if np.any(valid_h):
+                    h_fields.append(Y[valid_h].T)
+                keep_h, inv_h = _selection(_classes(h_fields))
+        if keep_h is not None and inv_h is not None:
+            hodge_info_red = pairwise_hodge_size_factors(
+                Y[:, keep_h],
+                X=X_use[keep_h],
+                n_threads=n_threads,
+                use_native=(backend != "python"),
+            )
+            sf = np.asarray(hodge_info_red["size_factors"], dtype=np.float64)[inv_h]
+            hodge_info = dict(hodge_info_red)
+            hodge_info["size_factors"] = sf
+            if "gamma" in hodge_info:
+                hodge_info["gamma"] = np.asarray(hodge_info["gamma"], dtype=np.float64)[inv_h]
+            if "L_d" in hodge_info:
+                hodge_info["L_d"] = np.asarray(hodge_info["L_d"], dtype=np.float64)[inv_h]
+            if "Sigma_gamma" in hodge_info:
+                sg_red = np.asarray(hodge_info["Sigma_gamma"], dtype=np.float64)
+                hodge_info["Sigma_gamma"] = sg_red[np.ix_(inv_h, inv_h)]
+            if "phi_dg" in hodge_info:
+                hodge_info["phi_dg"] = np.asarray(hodge_info["phi_dg"], dtype=np.float64)[inv_h]
+        else:
+            hodge_info = pairwise_hodge_size_factors(
+                Y,
+                X=X_use,
+                n_threads=n_threads,
+                use_native=(backend != "python"),
+            )
+            sf = np.asarray(hodge_info["size_factors"], dtype=np.float64)
     else:
         sf = dispersion_unbiased_size_factors(Y, anchor_mask=anchor_mask, n_threads=n_threads)
     log_sf = np.log(sf)
@@ -691,6 +1048,7 @@ def run_de(
             log_depth=log_sf,
             negative_control_mask=nc_aligned,
             unorthogonalize=unorthogonalize,
+            min_df_perp=min_df_perp,
         )
         k_pc = int(pca_info["k_selected"])
         if k_pc > 0:
@@ -750,57 +1108,71 @@ def run_de(
             latent_clusters = None
     preflight["latent_clusters"] = latent_clusters
 
+    # Resolve eb_mode="auto" AFTER off and X_use (including PCA-BE) are finalized,
+    # matching run_robust_eb_multicontrast's exact whole-panel copy-collapse predicate.
+    if eb_mode_auto:
+        if clusters is None:
+            independent = True
+        else:
+            cl_ids_auto = _validate_unit_ids(clusters, "clusters")
+            _, cl_inv_auto, cl_counts_auto = np.unique(
+                cl_ids_auto, return_inverse=True, return_counts=True
+            )
+            n_cl_auto = int(cl_counts_auto.size)
+            if n_cl_auto == int(Y.shape[1]):
+                independent = True
+            elif int(np.gcd.reduce(cl_counts_auto)) > 1:
+                from ._nb_copies import _classes, _selection
+
+                fields_cp = [cl_inv_auto, X_use]
+                if groups is not None and not isinstance(groups, str):
+                    _, g_inv_cp = np.unique(
+                        _validate_unit_ids(groups, "groups"), return_inverse=True
+                    )
+                    if g_inv_cp.shape[0] == Y.shape[1]:
+                        fields_cp.append(g_inv_cp)
+                design_cp = _classes(fields_cp)
+                keep_cp, _ = _selection(design_cp)
+                if keep_cp is not None and int(keep_cp.size) == n_cl_auto:
+                    if off_arr.ndim == 2 and off_arr.shape == Y.shape:
+                        off_fin = np.all(np.isfinite(off_arr), axis=1)
+                    elif off_arr.ndim == 1 and off_arr.shape[0] == Y.shape[1]:
+                        off_fin = np.full(Y.shape[0], bool(np.all(np.isfinite(off_arr))), dtype=bool)
+                    else:
+                        off_fin = np.zeros(Y.shape[0], dtype=bool)
+                    valid_rows = np.all(np.isfinite(Y) & (Y >= 0.0), axis=1) & off_fin
+                    joint_fields = [design_cp]
+                    if off_arr.ndim == 1 and off_arr.shape[0] == Y.shape[1]:
+                        joint_fields.append(off_arr)
+                    elif off_arr.ndim == 2 and off_arr.shape == Y.shape and np.any(valid_rows):
+                        joint_fields.append(off_arr[valid_rows].T)
+                    if np.any(valid_rows):
+                        joint_fields.append(Y[valid_rows].T)
+                    keep_y, _ = _selection(_classes(joint_fields))
+                    independent = keep_y is not None and int(keep_y.size) == n_cl_auto
+                else:
+                    independent = False
+            else:
+                independent = False
+        eb_mode = "robust_two_sided" if independent else "upward_safe"
+
     # ------------------------------------------------------------------
-    # Multi-Contrast Fast Path: fit GLM + shared CR2 caches ONCE!
-    # ------------------------------------------------------------------
+    # Fit each distinct tier once. Q=1 follows the same path as every other row.
+    mc = run_robust_eb_multicontrast(
+        counts=Y, X=X_use, contrasts=C_use if is_multi else c_use, log_offset=off,
+        groups=groups, clusters=clusters, c_huber=c_huber, use_sample_weights=use_sample_weights,
+        eb_small_n_threshold=eb_small_n_threshold, eb_mode=eb_mode,
+        allow_underdispersion=allow_underdispersion, max_iter=max_iter, tol=tol,
+        fast_moments=fast_moments, n_threads=n_threads, backend=backend,
+    )
     if is_multi:
-        assert C_use is not None
-        G = Y.shape[0]
-        Q = C_use.shape[0]
-        mc = run_multicontrast_cr2(
-            counts=Y,
-            X=X_use,
-            contrasts=C_use,
-            log_offset=off,
-            size_factors=None,
-            groups=groups,
-            clusters=clusters,
-            c_huber=c_huber,
-            use_sample_weights=use_sample_weights,
-            eb_small_n_threshold=eb_small_n_threshold,
-            eb_mode=eb_mode,
-            matrix_eb=False,
-            allow_underdispersion=allow_underdispersion,
-            norm_method=nm,
-            fit=None,
-            max_iter=max_iter,
-            tol=tol,
-            fast_moments=fast_moments,
-            n_threads=n_threads,
-            backend=backend,
-            _compute_omnibus=False,
-        )
+        G, Q = Y.shape[0], C_use.shape[0]
         shared_fit = mc["fit"]
         cov_ihw_base = (
             _compute_cov_ihw(Y, sf, log_offset, size_factors, off_arr, sf_eff)
             if fdr_method == "ihw"
             else None
         )
-
-        # Precompute shared full-panel residuals/weights once if norm_method="hodge" Stage B is active
-        res_all_dg: np.ndarray | None = None
-        W_all_dg: np.ndarray | None = None
-        kurt_cache: dict[bytes, tuple[float, float]] = {}
-        if hodge_info is not None and log_offset is None and G > 0:
-            beta_mat_s = np.asarray(shared_fit["beta"], dtype=np.float64)
-            phi_g_s = np.asarray(shared_fit["phi_group"], dtype=np.float64)
-            grp_eff_s = shared_fit.get("groups_effective")
-            eta_all = np.clip(beta_mat_s @ X_use.T + off[None, :], -25.0, 25.0)
-            mu_all = np.exp(eta_all)
-            phi_all = _phi_by_sample(phi_g_s, grp_eff_s, None)
-            with np.errstate(divide="ignore", invalid="ignore"):
-                res_all_dg = ((Y - mu_all) / np.maximum(mu_all, 1e-12)).T
-                W_all_dg = (mu_all / np.maximum(1.0 + phi_all * mu_all, 1e-12)).T
 
         stacked_lfc = np.empty((G, Q), dtype=np.float64)
         stacked_shrunk = np.empty((G, Q), dtype=np.float64)
@@ -819,52 +1191,15 @@ def run_de(
         stacked_gamma_scale = np.empty(Q, dtype=np.float64)
 
         per_contrast: dict[str, dict[str, object]] = {}
-        refit_groups = (
-            groups
-            if groups is not None
-            else (
-                "pooled"
-                if shared_fit.get("groups_effective") is None
-                else shared_fit["groups_effective"]
-            )
-        )
-
         counts_fp_mc = _offset_row_fingerprint(Y)
         for r, cname in enumerate(contrast_names):
             c_r = C_use[r]
-            fit_r: dict[str, object] = {
-                "lfc_log2": mc["contrast_lfc_log2"][:, r],
-                "se_log2": mc["contrast_se_log2"][:, r],
-                "t_stat": mc["contrast_t_stat"][:, r],
-                "df_eff": mc["contrast_df_eff"][:, r],
-                "p_raw": mc["contrast_p_raw"][:, r],
-                "testable": mc["contrast_testable"][:, r],
-                "beta": shared_fit["beta"],
-                "phi_group": shared_fit["phi_group"],
-                "sample_weights": shared_fit["sample_weights"],
-            }
-            for _k in (
-                "converged",
-                "firth_converged",
-                "is_separated",
-                "groups_effective",
-                "phi_raw_group",
-                "cluster_weights",
-                "cluster_rho",
-                "n_clusters",
-                "_origin_shift",
-                "_copy_keep",
-                "_copy_reduced_per_gene",
-            ):
-                if _k in shared_fit:
-                    fit_r[_k] = shared_fit[_k]
-
+            fit_r = mc["fits"][r]
             gamma_scale_r = float(gamma_scale)
             hodge_diag_r: dict[str, object] | None = None
             sf_r = sf
             off_r = off
             cov_ihw_r = cov_ihw_base
-            hodge_refit_ran = False
 
             if hodge_info is not None and log_offset is None:
                 fit_r, off_r, sf_r, gamma_scale_r, hodge_diag_r, cov_ihw_r = (
@@ -877,7 +1212,7 @@ def run_de(
                         sf,
                         hodge_info=hodge_info,
                         gamma_scale=gamma_scale,
-                        refit_groups=refit_groups,
+                        refit_groups=groups,
                         clusters=clusters,
                         c_huber=c_huber,
                         use_sample_weights=use_sample_weights,
@@ -892,17 +1227,8 @@ def run_de(
                         fdr_method=fdr_method,
                         size_factors=size_factors,
                         cov_ihw=cov_ihw_base,
-                        res_all_dg=res_all_dg,
-                        W_all_dg=W_all_dg,
-                        kurt_cache=kurt_cache,
                     )
                 )
-                hodge_refit_ran = bool(
-                    isinstance(hodge_diag_r, dict)
-                    and isinstance(hodge_diag_r.get("stage_b"), dict)
-                    and hodge_diag_r["stage_b"].get("refit_applied", False)
-                )
-
             fin_r = _finalize_contrast_outputs(
                 fit_r,
                 Y,
@@ -912,8 +1238,11 @@ def run_de(
                 mu_scale_shift=mu_scale_shift,
                 lfc_threshold=lfc_threshold,
                 fdr_method=fdr_method,
+                ortho_multi=ortho_multi,
                 ihw_alpha_f=ihw_alpha_f,
                 cov_ihw=cov_ihw_r,
+                log_offset_eff=off_r,
+                clusters=clusters,
                 shrink_mode=shrink_mode,
                 n_threads=n_threads,
                 backend=backend,
@@ -922,11 +1251,6 @@ def run_de(
             fin_r["size_factors"] = sf_r
             fin_r["fit"] = fit_r
             off_r_arr = np.asarray(off_r, dtype=np.float64)
-            from .native_backend import native_available as _qm_native_available
-
-            mc_used_native = (str(backend).lower() != "python") and _qm_native_available()
-            # Python multi-contrast sandwich in multicontrast.py evaluates exact moments unless Hodge Stage B refit ran
-            fm_r = bool(fast_moments) if (mc_used_native or hodge_refit_ran) else False
             cl_preserved = (
                 None
                 if clusters is None
@@ -954,6 +1278,7 @@ def run_de(
                 off_fp_r = _offset_row_fingerprint(off_r_arr)
             fin_r["_receipt_meta"] = {
                 "modality": "bulk_rnaseq",
+                "eb_mode": eb_mode,
                 "X": x_ro_r,
                 "contrast": c_ro_r,
                 "counts_fp": counts_fp_mc,
@@ -964,9 +1289,9 @@ def run_de(
                 "clusters": cl_preserved,
                 "groups": grp_preserved,
                 "groups_pooled": bool(np.asarray(fit_r["phi_group"]).shape[1] == 1),
-                "c_huber": float(c_huber),
-                "fast_moments": fm_r,
-                "use_sample_weights": bool(use_sample_weights),
+                "c_huber": float(fit_r.get("c_huber_effective", c_huber)),
+                "fast_moments": bool(fast_moments),
+                "use_sample_weights": bool(fit_r.get("use_sample_weights_effective", use_sample_weights)),
                 "allow_underdispersion": bool(allow_underdispersion),
                 "mu_scale_shift": float(mu_scale_shift),
                 "lfc_threshold": float(lfc_threshold),
@@ -1009,6 +1334,11 @@ def run_de(
             "q_comp": stacked_q_comp,
             "p_scale": stacked_p_scale,
             "q_scale": stacked_q_scale,
+            "ortho_multi_info": {
+                cname: per_contrast[cname].get("ortho_multi_info") for cname in contrast_names
+            }
+            if ((fdr_method == "np_lfdr") or (fdr_method == "bh" and ortho_multi == "on"))
+            else None,
             "s_value": stacked_s_value,
             "lfsr": stacked_lfsr,
             "gamma_scale": stacked_gamma_scale,
@@ -1025,25 +1355,7 @@ def run_de(
     # ------------------------------------------------------------------
     # Single-Contrast Path
     # ------------------------------------------------------------------
-    # Layer 3: Fisher-consistent Huberized Heteroskedastic NB + Clustered CR2/HC2 Sandwich
-    fit = fit_huber_nb_glm(
-        counts=Y,
-        X=X_use,
-        log_offset=off,
-        contrast=c_use,
-        groups=groups,
-        clusters=clusters,
-        c_huber=c_huber,
-        use_sample_weights=use_sample_weights,
-        max_iter=max_iter,
-        tol=tol,
-        eb_small_n_threshold=eb_small_n_threshold,
-        eb_mode=eb_mode,
-        allow_underdispersion=allow_underdispersion,
-        n_threads=n_threads,
-        fast_moments=fast_moments,
-        backend=backend,
-    )
+    fit = mc["fit"]
 
     # Layer 3b: Safe Stage B Contrast-Space Compositional Refinement (only when norm_method="hodge")
     gamma_scale_eff = float(gamma_scale)
@@ -1094,8 +1406,11 @@ def run_de(
         mu_scale_shift=mu_scale_shift,
         lfc_threshold=lfc_threshold,
         fdr_method=fdr_method,
+        ortho_multi=ortho_multi,
         ihw_alpha_f=ihw_alpha_f,
         cov_ihw=cov_ihw,
+        log_offset_eff=off,
+        clusters=clusters,
         shrink_mode=shrink_mode,
         n_threads=n_threads,
         backend=backend,
@@ -1134,12 +1449,12 @@ def run_de(
             n_perm=n_perm_cert,
             clusters=clusters,
         )
-        if fdr_method == "ihw" and isinstance(perm_cert, dict):
+        if (fdr_method in ("ihw", "np_lfdr") or ortho_multi == "on") and isinstance(perm_cert, dict):
             perm_cert["fdr_method"] = "bh"
             perm_cert["target_alpha"] = 0.05
             perm_cert["note"] = (
                 "Permutation calibration certificate evaluates unweighted BH at alpha=0.05, "
-                "not cross-fitted IHW."
+                "not cross-fitted IHW or NP-lfdr-BH."
             )
 
     off_fin_arr = np.asarray(off, dtype=np.float64)
@@ -1181,6 +1496,8 @@ def run_de(
         "p_scale": fin["p_scale"],
         "q_scale": fin["q_scale"],
         "ihw_info": fin["ihw_info"],
+        "np_lfdr_info": fin["np_lfdr_info"],
+        "ortho_multi_info": fin["ortho_multi_info"],
         "s_value": fin["s_value"],
         "lfsr": fin["lfsr"],
         "gamma_scale": fin["gamma_scale"],
@@ -1196,6 +1513,7 @@ def run_de(
         "fit": fit,
         "_receipt_meta": {
             "modality": "bulk_rnaseq",
+            "eb_mode": eb_mode,
             "X": x_ro_s,
             "contrast": c_ro_s,
             "counts_fp": _offset_row_fingerprint(Y),
@@ -1206,9 +1524,9 @@ def run_de(
             "clusters": cl_preserved_s,
             "groups": grp_preserved_s,
             "groups_pooled": bool(np.asarray(fit["phi_group"]).shape[1] == 1),
-            "c_huber": float(c_huber),
+            "c_huber": float(fit.get("c_huber_effective", c_huber)),
             "fast_moments": bool(fast_moments),
-            "use_sample_weights": bool(use_sample_weights),
+            "use_sample_weights": bool(fit.get("use_sample_weights_effective", use_sample_weights)),
             "allow_underdispersion": bool(allow_underdispersion),
             "mu_scale_shift": float(mu_scale_shift),
             "lfc_threshold": float(lfc_threshold),

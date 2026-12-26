@@ -1402,6 +1402,12 @@ def fit_huber_bb_glm(
     c_arr = np.asarray(contrast, dtype=np.float64).reshape(-1)
     if K_raw.ndim != 2 or N_raw.ndim != 2 or K_raw.shape != N_raw.shape:
         raise ValueError(f"k_inc {K_raw.shape} and n_tot {N_raw.shape} must be matching 2D (E, N) arrays.")
+    if K_raw.size > 0:
+        both_fin = np.isfinite(K_raw) & np.isfinite(N_raw)
+        if bool(np.any(both_fin & (K_raw > N_raw))):
+            raise ValueError(
+                "Invalid splicing counts: k_inc exceeds n_tot (k_inc must satisfy k_inc <= n_tot wherever finite)."
+            )
     if X_arr.ndim != 2:
         raise ValueError(f"X must be a 2D array of shape (N, F), got shape {X_arr.shape}.")
     E, N = K_raw.shape
@@ -4058,6 +4064,12 @@ def run_splicing_ql_bb_de(
 
     if K_raw.ndim != 2 or N_raw.ndim != 2 or K_raw.shape != N_raw.shape:
         raise ValueError(f"k_inc {K_raw.shape} and n_tot {N_raw.shape} must be matching 2D (E, N) arrays.")
+    if K_raw.size > 0:
+        both_fin = np.isfinite(K_raw) & np.isfinite(N_raw)
+        if bool(np.any(both_fin & (K_raw > N_raw))):
+            raise ValueError(
+                "Invalid splicing counts: k_inc exceeds n_tot (k_inc must satisfy k_inc <= n_tot wherever finite)."
+            )
     if X_arr.ndim != 2:
         raise ValueError(f"Design matrix X must be 2D, got shape {X_arr.shape}.")
     E, N = K_raw.shape

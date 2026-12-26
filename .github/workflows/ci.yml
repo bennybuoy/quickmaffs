@@ -19,14 +19,20 @@ jobs:
       matrix:
         include:
           - compiler: gcc
+            cc: gcc
             cxx: g++
             python-version: "3.11"
+            run_r_pkg: false
           - compiler: gcc
+            cc: gcc
             cxx: g++
             python-version: "3.12"
+            run_r_pkg: true
           - compiler: clang
+            cc: clang
             cxx: clang++
             python-version: "3.12"
+            run_r_pkg: false
 
     steps:
       - name: Checkout repository
@@ -37,27 +43,32 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
 
-      - name: Install native C++20 compiler toolchain and Base R
+      - name: Install native C99/C++20 compiler toolchain and Base R
         run: |
           sudo apt-get update
           if [ "${{ matrix.compiler }}" = "clang" ]; then
             sudo apt-get install -y --no-install-recommends clang libomp-dev make binutils r-base-core r-cran-survival
           else
-            sudo apt-get install -y --no-install-recommends g++ make binutils r-base-core r-cran-survival
+            sudo apt-get install -y --no-install-recommends gcc g++ make binutils r-base-core r-base-dev r-cran-survival
           fi
+          ${{ matrix.cc }} --version
           ${{ matrix.cxx }} --version
           Rscript --version
 
-      - name: Enforce strict -Wall -Wextra -Werror build for all 7 C++20 libraries
+      - name: Enforce strict -Wall -Wextra -Werror build for all 16 C99/C++20 libraries (serial and OpenMP)
         run: |
           make -C native clean
-          make -C native -j"$(nproc)" CXX=${{ matrix.cxx }}
+          make -C native -j"$(nproc)" CC=${{ matrix.cc }} CXX=${{ matrix.cxx }} NO_OPENMP=1
+          test "$(ls -1 native/libquickmaffs_*.so | wc -l)" -eq 16
+          make -C native clean
+          make -C native -j"$(nproc)" CC=${{ matrix.cc }} CXX=${{ matrix.cxx }}
           ls -lh native/libquickmaffs_*.so
-          test "$(ls -1 native/libquickmaffs_*.so | wc -l)" -eq 7
+          test "$(ls -1 native/libquickmaffs_*.so | wc -l)" -eq 16
           make -C native clean
 
       - name: Install strict zero-SciPy runtime dependencies and build real wheel via pip
         env:
+          CC: ${{ matrix.cc }}
           CXX: ${{ matrix.cxx }}
         run: |
           python -m pip install --upgrade pip
@@ -65,35 +76,35 @@ jobs:
           python -m pip install --no-deps .
           python -c "import importlib.util; assert importlib.util.find_spec('scipy') is None, 'scipy must not be installed in zero-SciPy stage'"
 
-      - name: Clean-room installed-wheel doctor, 18-gate verify, and 4/4 vignettes from /tmp
+      - name: Clean-room installed-wheel doctor, 21-gate verify, and 5/5 Python vignettes from /tmp
         run: |
           unset PYTHONPATH
           cd /tmp
           python - <<'PY'
+          import ctypes
           import importlib.util
           import os
           from pathlib import Path
           import quickmaffs
+          from quickmaffs._native_loader import NATIVE_LIBRARY_SPECS, REQUIRED_NATIVE_LIBRARIES
 
           assert importlib.util.find_spec("scipy") is None
           pkg_path = Path(quickmaffs.__file__).resolve()
           ws_path = Path(os.environ["GITHUB_WORKSPACE"]).resolve()
           assert ws_path not in pkg_path.parents, f"Imported from repo instead of wheel: {pkg_path}"
           libs = quickmaffs.list_available_native_libraries()
-          expected = {
-              "quickmaffs_core",
-              "quickmaffs_sparse",
-              "quickmaffs_splicing",
-              "quickmaffs_linalg",
-              "quickmaffs_exact",
-              "quickmaffs_survival",
-              "quickmaffs_manifold",
-          }
+          expected = set(REQUIRED_NATIVE_LIBRARIES)
+          assert len(expected) == 16, sorted(expected)
           assert expected.issubset(libs.keys()), f"Missing wheel libs: {sorted(expected - set(libs))}"
           bundled_dir = (pkg_path.parent / "_native").resolve()
-          for name in sorted(expected):
-              assert libs[name].resolve().parent == bundled_dir, f"{name} loaded from {libs[name]}, expected {bundled_dir}"
-          print("CLEANROOM_WHEEL_LIBS_OK", pkg_path, len(expected))
+          for base_name, _, req_syms in NATIVE_LIBRARY_SPECS:
+              logical = base_name[3:] if base_name.startswith("lib") else base_name
+              lib_path = libs[logical].resolve()
+              assert lib_path.parent == bundled_dir, f"{logical} loaded from {lib_path}, expected {bundled_dir}"
+              cdll = ctypes.CDLL(str(lib_path))
+              missing_syms = [s for s in req_syms if not hasattr(cdll, s)]
+              assert not missing_syms, f"{logical} missing symbols: {missing_syms}"
+          print("CLEANROOM_WHEEL_16LIBS_OK", pkg_path, len(expected))
           PY
           quickmaffs doctor
           quickmaffs verify --out /tmp/verify_zero_scipy.json
@@ -101,18 +112,71 @@ jobs:
           for script in examples/01_bulk_and_streaming_h5ad.py \
                         examples/02_survival_and_longitudinal.py \
                         examples/03_spatial_perturb_multiome.py \
-                        examples/04_proteomics_and_splicing.py; do
+                        examples/04_proteomics_and_splicing.py \
+                        examples/05_v11_frontiers_and_proofs.py; do
             echo "=== Running $script against installed wheel (strict zero-SciPy) ==="
             python -c "import runpy, sys; sys.modules['scipy'] = None; runpy.run_path('${{ github.workspace }}/$script', run_name='__main__')"
           done
 
-      - name: Rebuild in-tree native libs and run all v5 tests + 14/14 receipt harness (zero-SciPy, require R)
+      - name: Build, R CMD check, install, and verify zero-Python native R package (r/)
+        if: ${{ matrix.run_r_pkg }}
+        run: |
+          make -C native -j"$(nproc)" CC=${{ matrix.cc }} CXX=${{ matrix.cxx }}
+          R_LIB_DIR="$HOME/R/library"
+          mkdir -p "$R_LIB_DIR"
+          echo "R_LIBS_USER=$R_LIB_DIR" >> "$GITHUB_ENV"
+          export R_LIBS_USER="$R_LIB_DIR"
+          R CMD build r
+          _R_CHECK_FORCE_SUGGESTS_=false R CMD check --no-manual quickmaffs_*.tar.gz
+          printf 'CFLAGS = -O3 -march=x86-64 -mtune=generic\nCXXFLAGS = -O3 -march=x86-64 -mtune=generic\nCXX20FLAGS = -O3 -march=x86-64 -mtune=generic\n' > /tmp/qm_r_makevars
+          R_MAKEVARS_USER=/tmp/qm_r_makevars R CMD INSTALL -l "$R_LIB_DIR" quickmaffs_*.tar.gz
+          rm -f /tmp/qm_r_makevars
+          Rscript --vanilla examples/06_native_r_zero_python.R
+          python audits/verify_v20_r.py
+          rm -rf quickmaffs_*.tar.gz quickmaffs.Rcheck
+
+      - name: Rebuild in-tree native libs and run zero-SciPy pytest suite + 18/18 receipt harness (require R)
         env:
+          CC: ${{ matrix.cc }}
+          CXX: ${{ matrix.cxx }}
           QUICKMAFFS_REQUIRE_R: "1"
         run: |
-          make -C native -j"$(nproc)" CXX=${{ matrix.cxx }}
+          make -C native -j"$(nproc)" CC=${{ matrix.cc }} CXX=${{ matrix.cxx }}
           python -c "import importlib.util; assert importlib.util.find_spec('scipy') is None"
-          python -m pytest -q tests/test_v5*.py tests/test_v4_adapters_and_packaging.py tests/test_verify_18gates.py tests/test_v11_manifold_and_hodge.py
+          if [ "${{ matrix.run_r_pkg }}" = "true" ]; then
+            python -m pytest -q \
+              tests/test_v5*.py \
+              tests/test_v4_adapters_and_packaging.py \
+              tests/test_verify_18gates.py \
+              tests/test_v11_manifold_and_hodge.py \
+              tests/test_v11_base_r_receipts.py \
+              tests/test_confounding_v11.py \
+              tests/test_orthomulti_v11.py \
+              tests/test_hardening_v11.py \
+              tests/test_protein_overlap.py \
+              tests/test_v12_*.py \
+              tests/test_v20_*.py \
+              tests/test_v21_*.py \
+              tests/test_v22_*.py
+          else
+            python -m pytest -q \
+              tests/test_v5*.py \
+              tests/test_v4_adapters_and_packaging.py \
+              tests/test_verify_18gates.py \
+              tests/test_v11_manifold_and_hodge.py \
+              tests/test_v11_base_r_receipts.py \
+              tests/test_confounding_v11.py \
+              tests/test_orthomulti_v11.py \
+              tests/test_hardening_v11.py \
+              tests/test_protein_overlap.py \
+              tests/test_v12_*.py \
+              tests/test_v20_carbon_audit_regressions.py \
+              tests/test_v20_wave3b_qa_regressions.py \
+              tests/test_v20_pillar5_proof_carrier.py \
+              tests/test_v21_tA_s4_replay.py \
+              tests/test_v21_final_referee_regressions.py \
+              tests/test_v22_final_referee_regressions.py
+          fi
           python audits/verify_all_receipts.py --skip-build --require-r
 
       - name: Verify identical quickmaffs verify content seal with SciPy installed and run SciPy reference tests
@@ -146,19 +210,20 @@ jobs:
       - name: Install Homebrew libomp and verify toolchain
         run: |
           brew install libomp
+          clang --version
           clang++ --version
           uname -a
 
-      - name: Enforce strict -Wall -Wextra -Werror build for all 7 C++20 dylibs (with and without libomp)
+      - name: Enforce strict -Wall -Wextra -Werror build for all 16 C99/C++20 dylibs (with and without libomp)
         run: |
           make -C native clean
           make -C native -j"$(sysctl -n hw.ncpu)" NO_OPENMP=1
           ls -lh native/libquickmaffs_*.dylib
-          test "$(ls -1 native/libquickmaffs_*.dylib | wc -l)" -eq 7
+          test "$(ls -1 native/libquickmaffs_*.dylib | wc -l)" -eq 16
           make -C native clean
           make -C native -j"$(sysctl -n hw.ncpu)"
           ls -lh native/libquickmaffs_*.dylib
-          test "$(ls -1 native/libquickmaffs_*.dylib | wc -l)" -eq 7
+          test "$(ls -1 native/libquickmaffs_*.dylib | wc -l)" -eq 16
           otool -L native/libquickmaffs_core.dylib | grep -q "libomp"
           make -C native clean
 
@@ -169,16 +234,18 @@ jobs:
           python -m pip install --no-deps .
           python -c "import importlib.util; assert importlib.util.find_spec('scipy') is None"
 
-      - name: Clean-room installed-wheel doctor, 18-gate verify, and 4/4 vignettes on Apple Silicon
+      - name: Clean-room installed-wheel doctor, 21-gate verify, and 5/5 Python vignettes on Apple Silicon
         run: |
           unset PYTHONPATH
           cd /tmp
           python - <<'PY'
+          import ctypes
           import importlib.util
           import os
           import platform
           from pathlib import Path
           import quickmaffs
+          from quickmaffs._native_loader import NATIVE_LIBRARY_SPECS, REQUIRED_NATIVE_LIBRARIES
 
           assert platform.machine() == "arm64", platform.machine()
           assert importlib.util.find_spec("scipy") is None
@@ -186,21 +253,18 @@ jobs:
           ws_path = Path(os.environ["GITHUB_WORKSPACE"]).resolve()
           assert ws_path not in pkg_path.parents, f"Imported from repo instead of wheel: {pkg_path}"
           libs = quickmaffs.list_available_native_libraries()
-          expected = {
-              "quickmaffs_core",
-              "quickmaffs_sparse",
-              "quickmaffs_splicing",
-              "quickmaffs_linalg",
-              "quickmaffs_exact",
-              "quickmaffs_survival",
-              "quickmaffs_manifold",
-          }
+          expected = set(REQUIRED_NATIVE_LIBRARIES)
+          assert len(expected) == 16, sorted(expected)
           assert expected.issubset(libs.keys()), f"Missing wheel libs: {sorted(expected - set(libs))}"
           bundled_dir = (pkg_path.parent / "_native").resolve()
-          for name in sorted(expected):
-              p = libs[name].resolve()
+          for base_name, _, req_syms in NATIVE_LIBRARY_SPECS:
+              logical = base_name[3:] if base_name.startswith("lib") else base_name
+              p = libs[logical].resolve()
               assert p.parent == bundled_dir and p.suffix == ".dylib", p
-          print("MACOS_ARM64_WHEEL_LIBS_OK", pkg_path, len(expected))
+              cdll = ctypes.CDLL(str(p))
+              missing_syms = [s for s in req_syms if not hasattr(cdll, s)]
+              assert not missing_syms, f"{logical} missing symbols: {missing_syms}"
+          print("MACOS_ARM64_WHEEL_16LIBS_OK", pkg_path, len(expected))
           PY
           quickmaffs doctor
           quickmaffs verify --out /tmp/verify_macos_zero_scipy.json
@@ -208,13 +272,29 @@ jobs:
           for script in examples/01_bulk_and_streaming_h5ad.py \
                         examples/02_survival_and_longitudinal.py \
                         examples/03_spatial_perturb_multiome.py \
-                        examples/04_proteomics_and_splicing.py; do
+                        examples/04_proteomics_and_splicing.py \
+                        examples/05_v11_frontiers_and_proofs.py; do
             echo "=== Running $script on Apple Silicon (strict zero-SciPy) ==="
             python -c "import runpy, sys; sys.modules['scipy'] = None; runpy.run_path('${{ github.workspace }}/$script', run_name='__main__')"
           done
 
-      - name: Rebuild in-tree dylibs and run full v5 pytest suite + zero-SciPy receipt harness
+      - name: Rebuild in-tree dylibs and run zero-SciPy pytest suite + receipt harness
         run: |
           make -C native -j"$(sysctl -n hw.ncpu)"
-          python -m pytest -q tests/test_v5*.py tests/test_v4_adapters_and_packaging.py tests/test_verify_18gates.py tests/test_v11_manifold_and_hodge.py
+          python -m pytest -q \
+            tests/test_v5*.py \
+            tests/test_v4_adapters_and_packaging.py \
+            tests/test_verify_18gates.py \
+            tests/test_v11_manifold_and_hodge.py \
+            tests/test_confounding_v11.py \
+            tests/test_orthomulti_v11.py \
+            tests/test_hardening_v11.py \
+            tests/test_protein_overlap.py \
+            tests/test_v12_*.py \
+            tests/test_v20_carbon_audit_regressions.py \
+            tests/test_v20_wave3b_qa_regressions.py \
+            tests/test_v20_pillar5_proof_carrier.py \
+            tests/test_v21_tA_s4_replay.py \
+            tests/test_v21_final_referee_regressions.py \
+            tests/test_v22_final_referee_regressions.py
           python audits/verify_all_receipts.py --skip-build

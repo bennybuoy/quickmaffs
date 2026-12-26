@@ -4,48 +4,43 @@
 
 <h1 align="center">QuickMAFFS</h1>
 
-<p align="center"><strong><code>quickmaffs v1.0.0</code></strong> (<em>Multi-modal Audited Fast Finite-Sample Statistics</em>)</p>
+<p align="center"><strong><code>quickmaffs v1.1.0</code></strong> (<em>Multi-modal Audited Fast Finite-Sample Statistics</em>)</p>
 
 <p align="center">
-  <a href="https://github.com/bennybuoy/quickmaffs/blob/main/paper/QuickMAFFS_v1_Technical_Report.pdf"><img src="https://img.shields.io/badge/Paper-PDF-1b4965.svg" alt="Paper PDF" /></a>
-  <a href="https://doi.org/10.5281/zenodo.25255461"><img src="https://img.shields.io/badge/DOI-10.5281%2Fzenodo.25255461-1e40af.svg" alt="Zenodo DOI" /></a>
+  <a href="https://github.com/bennybuoy/quickmaffs/blob/main/paper/QuickMAFFS_v1_Technical_Report.pdf"><img src="https://img.shields.io/badge/Paper%20I-v1.0%20PDF-1b4965.svg" alt="Part I Technical Report PDF" /></a>
+  <a href="https://github.com/bennybuoy/quickmaffs/blob/main/paper/QuickMAFFS_v1_1_Formal_Biostatistics.pdf"><img src="https://img.shields.io/badge/Paper%20II-v1.1%20Proofs%20PDF-0f4c81.svg" alt="Part II Formal Biostatistics and Proofs PDF" /></a>
+  <a href="https://doi.org/10.5281/zenodo.25255460"><img src="https://img.shields.io/badge/DOI-10.5281%2Fzenodo.25255460-1e40af.svg" alt="Zenodo Concept DOI" /></a>
+  <a href="https://github.com/bennybuoy/quickmaffs/blob/main/formal/QuickMAFFS.lean"><img src="https://img.shields.io/badge/Lean%204-14%20Proofs%20%7C%200%20sorry-0d9488.svg" alt="14 Lean 4 Proofs" /></a>
   <a href="https://github.com/bennybuoy/quickmaffs/blob/main/LICENSE"><img src="https://img.shields.io/badge/Licence-MIT-2a9d8f.svg" alt="Licence: MIT" /></a>
   <a href="https://github.com/bennybuoy/quickmaffs#installation"><img src="https://img.shields.io/badge/SciPy-Zero%20Dependency-0f766e.svg" alt="Zero SciPy" /></a>
-  <a href="https://github.com/bennybuoy/quickmaffs#installation"><img src="https://img.shields.io/badge/Platforms-Linux%20x86--64%20%7C%20macOS%20arm64-334155.svg" alt="Linux x86-64 and Apple Silicon macOS arm64" /></a>
+  <a href="https://github.com/bennybuoy/quickmaffs#installation"><img src="https://img.shields.io/badge/Native%20R-Zero%20Python%20.Call()-2563eb.svg" alt="Zero Python R Package" /></a>
 </p>
 
-**Fast, cluster-robust statistical inference in Python & R (C++20 core) for large, messy, multi-donor biomedical datasets.**
+**Fast, cluster-robust, formally verified statistical inference in Python & zero-Python native R (C99/C++20 core), from small-`n` clean/spiked/sparse `3v3` bulk designs to million-cell multi-donor clinical cohorts.**
 
-Modern genomics and clinical cohorts routinely collect thousands of cells, spots, splice junctions, or mass-spectrometry measurements per patient, CRISPR guide, or TMT plex. Standard tools built for small homogeneous lab experiments often treat technical measurements as independent biological replicates, mistake tumour stromal contamination for tumour-intrinsic differential expression, run out of RAM opening million-cell `.h5ad` atlases, or glue together fragile R and Python pipelines with no audit trail.
+Modern genomics and clinical cohorts routinely collect thousands of cells, spots, splice junctions, or mass-spectrometry measurements per patient, CRISPR guide, or TMT plex, while small-`n` bench studies suffer from single-sample outlier spikes, structural zeros, and multi-contrast coupling. Standard tools either treat technical measurements as independent biological replicates, leak false positives under skewed donor shocks and plex missingness, run out of RAM on million-cell `.h5ad` atlases, or glue together fragile Python/R pipelines with no audit trail.
 
-`QuickMAFFS` replaces that patchwork with one compiled C++20/OpenMP engine (requiring only Python and NumPy; **zero SciPy dependency**), drop-in wrappers for Python (`DataFrame`, `AnnData`, `MuData`, `SpatialData`, on-disk `.h5ad`) and R/Bioconductor (`matrix`, `data.frame`, `DESeqDataSet`, `SummarizedExperiment`, `DGEList`), and standalone **Base-R verification receipts** so any collaborator or reviewer can independently replay your test statistics in vanilla R.
-
-> **Who this is for (and who it isn't):** QuickMAFFS is built for **large, noisy, clustered, many-covariate cohorts** (clinical cohorts, multi-donor atlases, TCGA-style oncology, multi-centre survival, multi-plex TMT proteomics, CRISPR screens). If you are running a tidy, unclustered `4 vs 4` cell-line or inbred-mouse experiment without outliers or clustering, `edgeR` and `limma-voom` were built for that regime and already work well there.
+`QuickMAFFS v1.1.0` replaces that patchwork with **16 compiled C99/C++20/OpenMP libraries** (requiring only Python and NumPy; **zero SciPy dependency**), a **zero-Python native R package with Bioconductor container support** (`27` registered `.Call()` routines / `31` exported R functions, zero `reticulate`, `3.55e-15` max abs R-Python parity error across 333 numeric fields on all 19 `v1.1` native C99 wrappers), **14 machine-checked Lean 4 + Mathlib4 theorem modules** (`formal/QuickMAFFS/Theorem1..14.lean`, `5,026` LOC, zero `sorry`), and standalone **Base-R verification receipts** so any collaborator or reviewer can independently replay your test statistics in vanilla R.
 
 ---
 
 ## Installation
 
-Prebuilt wheels bundle all seven C++20/OpenMP libraries for **Linux x86-64** (`manylinux_2_28_x86_64`) and **Apple Silicon macOS** (`macosx_12_0_arm64`, with bundled `libomp`). Requires Python `>= 3.10` and `numpy >= 1.24` (optional `h5py` for direct `.h5ad` streaming and `pandas` for DataFrame helpers).
+Prebuilt wheels bundle the compiled C99/C++20/OpenMP libraries for **Linux x86-64** (`manylinux_2_28_x86_64`), **Apple Silicon macOS** (`macosx_12_0_arm64`, with bundled `libomp`), and **Windows x86-64** (`win_amd64`, with bundled MinGW UCRT64 OpenMP runtime). Requires Python `>= 3.10` and `numpy >= 1.24` (optional `h5py` for direct `.h5ad` streaming and `pandas` for DataFrame helpers).
 
 ```bash
-# Prebuilt wheel (Linux x86-64 or Apple Silicon macOS arm64; zero SciPy)
+# Prebuilt wheel (Linux x86-64, Apple Silicon macOS arm64, or Windows x86-64; zero SciPy)
 pip install quickmaffs
 
 # With on-disk .h5ad streaming support (adds h5py)
 pip install "quickmaffs[streaming]"
 
-# Check native libraries and run the 18 built-in mathematical verification gates (~2 s)
+# Check native libraries and run the 21 built-in mathematical verification gates (~3 s)
 quickmaffs doctor
 quickmaffs verify
 ```
 
-**Using R / Bioconductor?** Install the thin R helper package (wraps the exact same compiled engine in-process via `reticulate`, accepting R matrices/data frames plus `DESeqDataSet`, `SummarizedExperiment`, and `DGEList` objects directly). Modern `reticulate` auto-provisions the `quickmaffs` wheel via `py_require("quickmaffs")`; on older `reticulate` or shared HPC servers, run `pip install quickmaffs` in your Python environment and optionally pin it with `quickmaffs_use_python("/path/to/python")`:
-
-```r
-remotes::install_github("bennybuoy/quickmaffs", subdir = "r")
-library(quickmaffs)
-```
+**Using R / Bioconductor?** The native R package (`r/`) compiles directly from C99/C++20 (`26/26` shared C/C++/header files mirrored byte-for-byte with `native/`) and requires **zero Python runtime** (`R CMD check --no-manual`: `0` errors, `0` warnings, `0` notes on R 4.5.3). Run `R CMD INSTALL r` from this checkout (or `remotes::install_github("bennybuoy/quickmaffs", subdir = "r")`). It accepts R matrices and data frames plus `DESeqDataSet`, `SummarizedExperiment`, and `DGEList` objects, registering `27` native `.Call()` routines and exporting `31` R functions (`12` high-level wrappers + `19` `v1.1` C99 engine wrappers including `quickmaffs_de`, `quickmaffs_glmm_eb_fit`, `quickmaffs_causal_sens_coupled`, `quickmaffs_spatial_donor_el`, `quickmaffs_thinned_bimodality_bc`, `quickmaffs_joint_rna_prot`, `quickmaffs_proof_preflight`, `quickmaffs_receipt`, and more). See [the native R/Python overlap guide](https://github.com/bennybuoy/quickmaffs/blob/main/docs/native_r_overlap.md) and `?quickmaffs`.
 
 **Using a coding agent?** Install the portable Agent Skill ([`skills/quickmaffs/SKILL.md`](https://github.com/bennybuoy/quickmaffs/blob/main/skills/quickmaffs/SKILL.md)) for Claude Code, Codex, Antigravity, Cursor, OpenClaw, or Hermes:
 
@@ -59,13 +54,13 @@ npx skills add bennybuoy/quickmaffs
 Prebuilt Linux x86-64 wheels target portable baseline x86-64 (`-march=x86-64 -mtune=generic`, `GLIBC_2.23`, verified on older pre-AVX2 Xeon servers) and automatically dispatch AVX2/AVX-512 SIMD instructions at runtime when supported by the host CPU.
 
 ```bash
-# Build from source (compiles all 7 C++20 shared libraries automatically)
+# Build from source (compiles all 16 C99/C++20 shared libraries automatically)
 git clone https://github.com/bennybuoy/quickmaffs.git
 cd quickmaffs
 pip install .
 
 # Optional: build with Clang on Linux (requires clang + libomp-dev)
-CXX=clang++ pip install .
+CC=clang CXX=clang++ pip install .
 
 # Optional: tune native binaries specifically for the current machine
 QUICKMAFFS_NATIVE_OPT=1 pip install .
@@ -83,8 +78,8 @@ QUICKMAFFS_NATIVE_OPT=1 pip install .
 | [**2. Single-Cell & Streaming**](#2-single-cell--streaming) | Million-cell `.h5ad` atlases on laptop RAM; donor pseudobulk or cluster-free continuous manifold DE | `AnnData` + `decoupler` + `edgeR`, cell-level `Scanpy` | `run_streaming_h5ad`, `run_manifold_de`, `run_de_anndata` |
 | [**3. Survival & Longitudinal**](#3-survival--longitudinal) | Multi-hospital competing-risks survival; repeated clinical lab measurements linked to time-to-event | `survival::finegray`, `cmprsk`, `lme4` + `coxph` | `run_survival_dataframe`, `run_longitudinal_dataframe` (R: `quickmaffs_survival`, `quickmaffs_longitudinal`) |
 | [**4. Spatial, Perturb-seq, Multiome & Splicing**](#4-spatial-perturb-seq-multiome--splicing) | Spatial tumour-border gradients, guide-clustered CRISPR screens, scATAC+scRNA cis-linkage, alternative splicing | `SPARK-X`, `Squidpy`, `Signac::LinkPeaks`, `edgeR::diffSpliceDGE` | `run_spatial_anndata`, `run_perturb_anndata`, `run_multiome_mudata`, `run_splicing_counts` (R: `quickmaffs_splicing`) |
-| [**5. Clinical Proteomics**](#5-clinical-proteomics) | Multi-plex TMT or DIA protein intensities with missing-not-at-random (MNAR) dropout | `limma` + `duplicateCorrelation`, `DEqMS` | `run_proteomics_dataframe` (R: `quickmaffs_proteomics`) |
-| [**6. Base-R Math Receipts**](#6-base-r-math-receipts) | Independent per-feature verification scripts that execute in vanilla `Rscript` | Ad-hoc manual spot checks | `generate_bulk_feature_receipt`, `generate_streaming_feature_receipt`, `generate_feature_receipt` (R: `quickmaffs_receipt`) |
+| [**5. Clinical Proteomics & Joint Multi-Omics**](#5-clinical-proteomics) | Multi-plex TMT or DIA protein intensities with MNAR dropout, dropped bridge pools, crossed/nested `GLMM-EB`, or joint RNA+MNAR proteomics with calibration uncertainty | `limma` + `duplicateCorrelation`, `DEqMS`, `lme4` | `run_proteomics_dataframe`, `run_bridge_tmt_proteomics`, `run_glmm_reml_eb`, `joint_multiomic.run_joint_rna_prot` (R: `quickmaffs_proteomics`, `quickmaffs_bridge_tmt`, `quickmaffs_glmm_eb_fit`, `quickmaffs_joint_rna_prot`) |
+| [**6. Base-R Receipts, New `v1.1.0` Frontiers & Lean 4 Proofs**](#6-base-r-math-receipts) | Standalone vanilla Base-R receipts, count thinning + Besag-Clifford sequential MC, spatial AEL donor inference, genome-wide coupled-prior sensitivity bounds, certified proof carrier, and 14 Lean 4 + Mathlib4 proofs | Ad-hoc manual checks & fixed-prior bounds | `generate_bulk_feature_receipt`, `thinning.thinned_bimodality`, `spatial_reml.donor_el_test`, `causal_sens.coupled_sensitivity_bounds`, `proof_carrier.autopilot` (R: `quickmaffs_receipt`, `quickmaffs_thinned_bimodality_bc`, `quickmaffs_spatial_donor_el`, `quickmaffs_causal_sens_coupled`) |
 
 > **For Biostatisticians & Methodologists:** Want the full mathematical craft log for each section above (why standard estimators break, what we tried first that failed, and the exact equations that worked)? Read the six dedicated essays in [`docs/methods/README.md`](https://github.com/bennybuoy/quickmaffs/blob/main/docs/methods/README.md).
 
@@ -333,34 +328,52 @@ print(quickmaffs.format_receipt_markdown(rec))
 print(quickmaffs.render_replay_r(rec))
 ```
 
-QuickMAFFS labels verification scope honestly across two layers:
+QuickMAFFS labels verification scope honestly across three layers:
 
-- **Layer 1 (Raw-estimator parity):** Independent textbook scripts and raw-R reference suites verify the underlying GLM, Fine-Gray, quadrature, and streaming math directly (`Base-R CR2` parity `8.3e-16`; `survival::finegray` parity `<= 1.2e-11` synthetic / `5.85e-9` across 20 unpenalised METABRIC gene fits). Run the 14-check Layer 1 suite with live R enforcement via `QUICKMAFFS_REQUIRE_R=1 python audits/verify_all_receipts.py --require-r`.
-- **Layer 2 (Per-discovery Base-R receipts, `quickmaffs/receipts.py`):** Given a feature's exported donor-score vector, vanilla Base R independently verifies the cluster-level statistic and saddlepoint tail (and exact/Monte Carlo permutation counts where enabled). It does not re-fit the upstream GLM or Fine-Gray model from raw matrices inside R (that is covered by Layer 1).
+- **Layer 1 (Raw-estimator parity):** Independent textbook scripts and raw-R reference suites verify the underlying GLM, Fine-Gray, quadrature, and streaming math directly (`Base-R CR2` parity `8.3e-16`; `survival::finegray` parity `<= 1.2e-11` synthetic / `5.85e-9` across 20 unpenalised METABRIC gene fits). Run the 18-check Layer 1 suite with live R enforcement via `QUICKMAFFS_REQUIRE_R=1 python audits/verify_all_receipts.py --require-r`, and cross-language R-Python parity via `python audits/verify_v20_r.py`.
+- **Layer 2 (Per-discovery Base-R receipts, `quickmaffs/receipts.py`):** Given a feature's exported donor-score vector (or variance ratios for unclustered empirical Bayes), vanilla Base R independently verifies the cluster-level statistic and saddlepoint tail (and exact/Monte Carlo permutation counts where enabled). It does not re-fit the upstream GLM or Fine-Gray model from raw matrices inside R (that is covered by Layer 1).
+- **Formal proofs (`formal/QuickMAFFS/Theorem1..14.lean`):** 14 machine-checked Lean 4 + Mathlib4 modules verify the underlying exact real-number and measure-theoretic theorems under standard axioms only (`[propext, Classical.choice, Quot.sound]`, zero `sorry`); IEEE-754 binary64 fidelity is enforced separately by Layers 1 and 2.
 
 ---
 
-## Headline Benchmarks (`quickmaffs v1.0.0`)
+## What Is New in `v1.1.0`: Formal Biostatistics & 14 Machine-Checked Lean 4 Proofs
 
-All metrics below come from clean-room runs on `quickmaffs v1.0.0` with zero SciPy. Full cohort tables, methods, and per-study breakdowns are in the [Technical Report PDF](https://github.com/bennybuoy/quickmaffs/blob/main/paper/QuickMAFFS_v1_Technical_Report.pdf) and [Master Validation Dossier](https://github.com/bennybuoy/quickmaffs/blob/main/docs/MASTER_VALIDATION_DOSSIER_PUBLIC.md).
+`QuickMAFFS v1.1.0` introduces six new mathematical frontiers in pure C99/C++20 and zero-Python native R, backed by **14 machine-checked Lean 4 + Mathlib4 theorem modules** ([`formal/QuickMAFFS/Theorem1..14_*.lean`](https://github.com/bennybuoy/quickmaffs/tree/main/formal/QuickMAFFS), `5,026` total LOC, `0` `sorry`, `0` custom axioms, `0` `native_decide`, strictly `[propext, Classical.choice, Quot.sound]`):
 
-| Domain / Benchmark | QuickMAFFS `v1.0.0` Result | Baseline Comparison / Verification |
+| Mathematical Frontier (`v1.1.0`) | What It Solves | Verified Behaviour & Formal Proof |
+| :--- | :--- | :--- |
+| **Tier-Decoupled Multi-Contrast Kish Leverage & `eb_mode="auto"`** | Prevents unrelated low-`n` sibling contrasts from altering high-`n` contrasts in joint multi-contrast fits, and adapts empirical Bayes cleanly between unclustered (`robust_two_sided`) and clustered (`upward_safe`) designs in both Python and native R. | `Theorem 5` (GL(P)/S_N/scale-invariant Kish arm leverage) & `Theorem 14` (tiered multi-contrast invariance); uses `2^-30` dyadic boundary snapping (`_snap_dyadic`) for `0.0`-ULP single-vs-joint reproducibility (`add_pca_be=False`). |
+| **Exact-Zero-df Geometric `voom` WLS + Adaptive Huber-M + `TREAT` & Scale Bounds** | Handles sparse/zero-inflated counts without inflating residual degrees of freedom on all-zero arms, adds adaptive Huber-M outlier protection, exact McCarthy-Smyth `TREAT`, and monotone Student-`t` + Normal scale propagation (`treat_gamma_star`). | `Theorem 8` (strict monotonicity & unique root for `gamma_star` and `TREAT` scale convolution); `~17x` vectorised `treat_gamma_star` speedup on `TCGA-LUAD` (`13.2 s`), exact `0.0`-ULP invariance on all-positive counts, `GL(P)`/`S_N` invariant. |
+| **Per-Feature FWL-REML `GLMM-EB` & Crossed Woodbury-Hotelling** | Fits per-feature random-intercept variance components (`tau_g^2, sigma_g^2`) with df-stratified robust EB and Kenward-Roger SE/df instead of pooling a single scalar correlation across heterogeneous-ICC features. | `Theorem 3` (compressed Woodbury precision & exact finite-`nu` Hotelling-`T^2` vs chi-square anti-conservatism); `1` null FP across 10 physical 8v8 plex shuffles on `CPTAC-UCEC` (`9,863` proteins, `0.05 s`/contrast) and controlled FDP across `G = 4, 6, 8, 12` donors. |
+| **Post-Selection Count Thinning & Besag-Clifford Sequential MC** | Eliminates data-snooping inflation after unsupervised clustering/feature selection and replaces coarse fixed-draw permutation floors with exact sequential stopping. | `Theorem 1`, `Theorem 6` (proving why disjoint proxy gene-splitting inflates `t^2` iff `R^2 > 1/d`), `Theorem 10` (NB2 thinning closure & depth-invariant U-statistics), & `Theorem 11` (exact discrete super-uniformity for all `1 <= h <= B`); `149x-170x` speedup (`draws=1_000_000, h_stop=20`, `p_min = 1/(10^6+1)`). |
+| **Spatial CR2 Traces & Asymmetry-Robust Adjusted Empirical Likelihood (`AEL`)** | Prevents skewed zero-mean donor shocks from exploding sign-flip, Huber, or unadjusted Owen EL tests when all `D` donors land on one side of zero. | `Theorem 2` (Bell-McCaffrey CR2 traces & exact group/sign-flip/slide super-uniformity) & `Theorem 13` (AEL pseudo-observation straddling, unique dual root, primal-dual equivalence, Bartlett factor `>= 1/2`); `0/100` false Benjamini-Yekutieli panels across `50,000` skewed donor nulls. |
+| **Crossed Donor x Plex MNAR Multi-Omics + Calibration Uncertainty** | Jointly models RNA + MNAR protein non-detection under crossed donor/plex random effects and propagates external calibration uncertainty in `(kappa, dpc)` from small calibration panels. | `Theorem 7` (strict convexity of pure logistic DPC, exponential-tilt & Chernoff saddle bounds, 1-D/2-D `AGHQ` exactness); exact analytic conditioning + `AGHQ-21` (`|AGHQ15 - AGHQ21| = 8.88e-16` on rank-2 grids) + deterministic antithetic Sobol Student-`t_7` QMC-SNIS (`7.50e-6` to `8.36e-6` on `2x2` to `4x4` grids); cuts `n_cal = 25` null FPR from `17.01%` to `5.21%`. |
+| **Genome-Wide Coupled-Prior Causal Sensitivity Bounds** | Tracks simultaneous prior-variance (`s_0^2`) contraction and prior-df (`d_0`) collapse when an omitted batch/confounder affects a fraction `pi_Z` of the genome, with Hill's (1970, Alg. 395) normal-deviate continuum to `df = 1e16`. | `Theorem 4` (fixed-prior moderated Cinelli-Hazlett bounds & interior non-monotonic dips) & `Theorem 12` (coupled `s_0^2` contraction, cross-gene log-variance inflation, conservative clipped `t_C` box); `2,000/2,000` (`100%`) oracle coverage under `25%`/`50%`/`100%` batch collapse. |
+| **`OrthoMulti`, `NP-lfdr-BH` & Prefix-Suffix Fine-Gray** | Cross-contrast borrowing for `>= 3` group designs (exact `0.0`-ULP no-op on 2-group designs) and `O(N)` competing-risks survival with Mundlak hospital frailty. | `Theorem 9` (exact algebraic equivalence of prefix-suffix scan to direct Fine-Gray risk-set sums, Cox reduction, Hessian PSD, Mundlak shift invariance); `+5` to `+9.4 pp` 3/4-group power at controlled FDP. |
+
+*(Dedicated multi-package head-to-head benchmarking studies against external R/Bioconductor ecosystems are maintained separately as standalone benchmark publications rather than bundled inside this package's test suite. For all equations, proofs, and craft notes, see [Part II PDF (`v1.1.0`)](https://github.com/bennybuoy/quickmaffs/blob/main/paper/QuickMAFFS_v1_1_Formal_Biostatistics.pdf) and [`docs/methods/07_v11_formal_biostatistics_and_proofs.md`](https://github.com/bennybuoy/quickmaffs/blob/main/docs/methods/07_v11_formal_biostatistics_and_proofs.md).)*
+
+### Multi-Modal Public Cohort Benchmarks (Zero SciPy)
+
+Full cohort tables, methods, and per-study breakdowns are in the [Part I Technical Report PDF (`v1.0.0`)](https://github.com/bennybuoy/quickmaffs/blob/main/paper/QuickMAFFS_v1_Technical_Report.pdf), the [Part II Formal Biostatistics & Proofs Paper PDF (`v1.1.0`)](https://github.com/bennybuoy/quickmaffs/blob/main/paper/QuickMAFFS_v1_1_Formal_Biostatistics.pdf), and the [Master Validation Dossier](https://github.com/bennybuoy/quickmaffs/blob/main/docs/MASTER_VALIDATION_DOSSIER_PUBLIC.md).
+
+| Domain / Benchmark | QuickMAFFS Result | Baseline Comparison / Verification |
 | :--- | :--- | :--- |
 | **Bulk Oncology (`TCGA-BRCA`, `16.4k x 1,200`)** | **`0 / 0 / 0`** false positives across 3 real label permutations (`gamma_scale=0.25`); `9.6 s` unclustered robust SEs (`HC3`) / `19.7 s` cluster-robust SEs (`CR2`); #1 top-2000 split-half gene concordance (`0.8785`). | vs `DESeq2 1.54.2` (`1,380 / 496 / 713` FPs; `1.55.18` devel: `1,238 / 646 / 614`) and `edgeR 5.1.3` (`1,624 / 1,001 / 917` FPs); isolates `12/12` benchmark cell-intrinsic pan-cancer drivers across 33 TCGA cohorts and flags stromal CAF confounders via 1:1 caliper matching. |
 | **Many-Covariate & Multi-Contrast Bulk (5 published cohorts)** | `TCGA-STAD` (`33.5k x 198`, `181` paired fixed effects): **`11.05 s`** (`364 MiB` RSS); `ARCHS4` (`40.5k x 1,075`, `128` covariates, `16` contrasts): **`258.7 s`** (`2.23 GiB` RSS). | **`2.09x` faster** than `limma 4.1.4` (`540 s`) on `ARCHS4`; `< 40 ms` collinearity (`VIF`) preflight; exact testable counts and `< 6.1e-12` parity vs reference fits. |
 | **Million-Cell `.h5ad` Streaming (1.26M Lupus PBMCs, `12.22 GB`)** | **`1.82 GiB`** peak RAM (`2.10 GiB` via `run_streaming_h5ad`; `605.5 MiB` steady-state RSS) across all `30,172` genes and `261` donors. | **`0.00`** exact numerical difference over `1.00B` nonzeros vs `anndata backed="r"` and `142.6 GiB` float32 dense Colab reference (`284.1 GiB` float64 footprint). |
-| **Continuous Manifold scRNA-seq (Perez Lupus, `236k` cells, `60` donors)** | **`159.3 s`**, **`1.30 GiB`** peak RAM (zero `AnnData`, zero `SciPy`); recovers `12/12` core interferon-stimulated genes (`ISGs`, `18/21` extended) + `9` local-state-only hits; `0/0/0` FDR-adjusted FPs on 30-donor null splits. | Eliminates cell-level pseudoreplication (`50%` to `60%` null FPs in naive cell tests) and stops pure curved-trajectory abundance shifts from faking DE (`0` FPs vs `309` in global pseudobulk); `0/6` sign inversions when `40%` of genes shift in one direction. |
+| **Continuous Manifold scRNA-seq (Perez Lupus, `236k` cells, `60` donors)** | **`159.3 s`**, **`1.30 GiB`** peak RAM (zero `AnnData`, zero `SciPy`); recovers `12/12` core interferon-stimulated genes (`ISGs`, `18/21` extended) + `9` local-state-only hits; `0/0/0` FDR-adjusted FPs on 30-donor null splits. | Eliminates cell-level pseudoreplication (`50%` to `60%` null FPs in naive cell tests) and prevents pure curved-trajectory abundance shifts from inducing false DE (`0` FPs vs `309` in global pseudobulk); `0/6` directional sign inversions across 6 asymmetric-shift scenarios (`40%` genes shifted in one direction). |
 | **Cox PH & Competing-Risks Survival (`METABRIC` & `TCGA`)** | Clustered Cox PH (`5k` genes, `500` patients, `33` hospitals) in **`0.31 s`** (`0.76 s` 1-thread; `0.38 s` with 2-df crossing); Fine-Gray (`200` genes) in **`0.28 s` to `0.40 s`**; `0/500` METABRIC and `0/54` TCGA null FPs. | **`50x` to `157x` faster** than R `survival::coxph` (`strata+cluster` / `+cox.zph`; `0` null FPs vs up to `91` LUAD / `391` BRCA in R) and **`251x` to `364x` faster** than R `survival::finegray` (`101.3 s`), matching R to `0.00` (unpenalised Cox) and `5.85e-9` (METABRIC Fine-Gray). |
 | **Longitudinal Landmarking (Mayo NAFLD `110k` obs & PBC)** | **`3.85 s`**; `0` post-landmark leakage (`0.0` diff under `+20 SD` future corruption); conditional `slope \| level` + leak-free encoder. | Huberised / Student-t `VB-EM` resists a transient single-visit lab outlier (`id = 93`) in Mayo `pbcseq` that caused unadjusted cluster SEs (`CR0`) in R to flip sign (`p = 5.10e-8`). |
-| **Clinical TMT & MNAR Proteomics (CPTAC Endometrial)** | **`1`** null FP across 10 physical plex nulls; `0/1,000` FDR-adjusted FPs on 16-plex MNAR nulls at `86.0%` power (`4.44%` FDR). | vs `335` FPs (`limma 4.1.5`) and `34` FPs (`limma 4.1.5::duplicateCorrelation`). |
-| **Pan-Cancer `SF3B1` Splicing (19 TCGA cohorts, `6,438` patients)** | Recovers `67/69` known `SF3B1` cryptic targets (Darman et al., panel FDR < 0.05; `AUROC = 0.9891`); `0/1,421` negative-control (non-HEAT) missense FPs. | On `57k`-junction TCGA-UVM shuffled null: **`3` FPs** in `25.7 s` (2 threads) vs `50` (`edgeR 5.1.3`, `37.2 s`) and `61-67` (`satuRn`, `220.8 s`). |
-| **Self-Verification & Cross-Platform CI** | `18/18` built-in math gates (`1.67 s`), `14/14` Layer 1 parity checks, **`224/224`** primary (`261/261` all-cohort) Base-R receipts PASS. | `323` strict zero-SciPy CI tests passing on portable Linux x86-64 (GCC & Clang) and Apple Silicon macOS `arm64`. |
+| **Clinical TMT & MNAR Proteomics (CPTAC Endometrial, `run_proteomics_dataframe` GH-16 MNAR)** | **`1`** null FP across 10 physical plex nulls (`v1.0.0` `>= 80%` complete-case subset); on synthetic 16-plex MNAR benchmarks: `0/1,000` FDR-adjusted FPs on nulls and `86.0%` power (`4.44%` FDR) on signal panels. | vs `335` FPs (unclustered `limma`) and `34` FPs (`limma::duplicateCorrelation`) on the `v1.0.0` subset (on the broader `>= 50%` observed `9,863`-protein `v1.1.0` table above, `limma 4.1.5::duplicateCorrelation` leaks `73-74` FPs vs `run_glmm_reml_eb`'s `1` FP). |
+| **Pan-Cancer `SF3B1` Splicing (19 TCGA cohorts, `6,438` patients)** | Recovers `67/69` known `SF3B1` cryptic targets (Darman et al. 2015, panel FDR < 0.05; `AUROC = 0.9891`); `0/1,421` negative-control (non-HEAT) missense junction tests false-positive. | On `57k`-junction TCGA-UVM shuffled null: **`3` FPs** in `25.7 s` (2 threads) vs `50` (`edgeR 5.1.3`, `37.2 s`) and `61-67` (`satuRn`, `220.8 s`). |
+| **Self-Verification, Native R & Lean 4 Proofs** | `21/21` built-in math gates, `18/18` Layer 1 parity checks, **`16/16`** C99/C++20 libs (`26/26` byte-identical `native/` <-> `r/src/`), **`27`** registered `.Call()` routines / **`31`** exported R functions / **`19`** `v1.1` C99 R wrappers (`3.55e-15` max abs error across 333 numeric fields), and **`14/14`** Lean 4 + Mathlib4 theorem modules (`5,026` LOC, `0` `sorry`). | Zero-SciPy pytest suites + `36/36` C/C++ sanitiser suite (ASan/LSan/UBSan) + Native R `R CMD check --no-manual` (`0` errors, `0` warnings, `0` notes) + independent dual code/math audits. |
 
 ---
 
 ## Runnable Examples (`examples/`)
 
-All four examples generate small synthetic datasets, run in under 5 seconds on CPU with zero SciPy, verify the isolated Python receipt replay, and print a Base-R replay receipt preview (call `render_replay_r(rec)` for the full script, or pass `verify_r=True` to execute R live):
+All six examples (5 zero-SciPy Python scripts + 1 zero-Python native R script) generate small synthetic datasets, run in seconds on CPU, and print reproducible outputs or standalone Base-R replay receipts:
 
 | Example | What It Demonstrates | Command |
 | :--- | :--- | :--- |
@@ -368,14 +381,18 @@ All four examples generate small synthetic datasets, run in under 5 seconds on C
 | [`examples/02_survival_and_longitudinal.py`](https://github.com/bennybuoy/quickmaffs/blob/main/examples/02_survival_and_longitudinal.py) | Multi-hospital Fine-Gray survival + longitudinal landmark `slope \| level` | `python examples/02_survival_and_longitudinal.py` |
 | [`examples/03_spatial_perturb_multiome.py`](https://github.com/bennybuoy/quickmaffs/blob/main/examples/03_spatial_perturb_multiome.py) | Spatial gradients, CRISPR Perturb-seq, and Multiome peak-to-gene linkage | `python examples/03_spatial_perturb_multiome.py` |
 | [`examples/04_proteomics_and_splicing.py`](https://github.com/bennybuoy/quickmaffs/blob/main/examples/04_proteomics_and_splicing.py) | TMT-plex `GH-16` MNAR proteomics + alternative splicing (`QL-CM` / `QL-BB`) | `python examples/04_proteomics_and_splicing.py` |
+| [`examples/05_v11_frontiers_and_proofs.py`](https://github.com/bennybuoy/quickmaffs/blob/main/examples/05_v11_frontiers_and_proofs.py) | `v1.1.0` frontiers: exact-zero-df geometric `voom`+`TREAT`, `GLMM-EB`, coupled-prior sensitivity, count thinning + Besag-Clifford MC, spatial AEL donor EL, and crossed MNAR multi-omics | `python examples/05_v11_frontiers_and_proofs.py` |
+| [`examples/06_native_r_zero_python.R`](https://github.com/bennybuoy/quickmaffs/blob/main/examples/06_native_r_zero_python.R) | Zero-Python native R `.Call()` walkthrough (`GLMM-EB`, coupled sensitivity, spatial AEL, Besag-Clifford MC) | `Rscript --vanilla examples/06_native_r_zero_python.R` |
 
 ---
 
 ## Honest Limits & Tradeoffs
 
 - **Starts from count or intensity tables:** QuickMAFFS is a statistical inference engine, not a read aligner or peak caller. Alignment (`STAR`, `Cell Ranger`), peak calling, and mass-spectrometry peptide quantification still happen upstream.
-- **Not built for tiny, clean `4 vs 4` bench studies:** QuickMAFFS is built for large, noisy, multi-donor, or clinical cohorts. For a tidy, unclustered `4 vs 4` cell-line or mouse experiment without outliers, `edgeR` and `limma-voom` were designed for that regime and already work well.
-- **Fewer false positives means fewer hits when replicates are scarce:** Putting error bars honestly at the donor, guide, or hospital level is deliberately conservative when you only have 3 CRISPR guides per target or 5 hospital cohorts. You will see fewer raw hits than cell-level or unclustered tools because those extra calls are largely pseudoreplication.
+- **Documented empirical Bayes & scale-bound conventions:** QuickMAFFS's empirical Bayes moderation intentionally caps prior degrees of freedom at `d0_cap = 50.0` (preventing runaway prior certainty on homogeneous panels), bounds prior scale to `[0.01, 100.0]`, uses a conservative dual-fit `min(df_pr_c, df_pr_l)` combination in NB-Huber `eb_mode="auto"`, and applies `gamma_scale = 0.25` strictly to `p_scale` / `q_scale` while leaving `p_comp` / `q_comp` unshifted (`gamma_scale = 0`). On clean zero-outlier `3v3` to `6v6` bulk panels, default `run_de()` / `quickmaffs_de()` trades a small amount of raw recall for tighter FDP; pass `estimand="geometric"` when `log2`-CPM geometric fold changes and `voom` precision weighting are desired.
+- **Native fallback warning & verification scope:** If a compiled native `.so`/`.dylib` is present on disk but cannot load (e.g., due to a shadowed `libstdc++` in `LD_LIBRARY_PATH`), QuickMAFFS emits a one-time `RuntimeWarning` before falling back to pure Python (run `quickmaffs doctor` to inspect all 16 libraries). Note that `quickmaffs verify` (`21/21` gates) verifies internal C99/C++20/Python/Base-R mathematical invariants and seal integrity, while Layer 1 receipts (`audits/verify_all_receipts.py`) verify textbook/Base-R/CRAN-`survival` raw-estimator parity; formal multi-package benchmark suites are published separately.
+- **Fewer false positives means fewer hits when replicates are scarce:** Putting error bars honestly at the donor, guide, or hospital level is deliberately conservative when you only have 3 CRISPR guides per target or 5 hospital cohorts. You will see fewer raw hits than cell-level or unclustered tools because those extra calls often reflect pseudoreplication.
+- **Coupled sensitivity & formal proof boundaries:** Coupled-prior sensitivity bounds (`causal_sens.coupled_sensitivity_bounds`) bound $(s_0^2, d_0)$ coupling algebraically holding short-fit residual df fixed (use `p_coupled_hi`; `panel_mode=True` uses sorted order statistics and is tighter than summary mode, though both can plateau on symmetric RSS panels). All 14 Lean 4 modules verify exact real-number/measure-theoretic propositions under standard axioms; IEEE-754 binary64 fidelity is enforced separately by the C99/R/Python parity suites.
 - **Use pseudobulk when one donor dominates a single-cell atlas:** If a few donors contribute 10x to 50x more cells than everyone else, stick with `mode="pseudobulk"` rather than cell-level models so one mega-donor does not dominate the fit.
 - **Targeted panels under 30 genes need an explicit scale reference:** Automatic compositional shift detection (`norm_method="hodge"`) needs at least 30 expressed genes to tell a global shift apart from noise. For tiny targeted panels, pass housekeeping genes or spike-ins as explicit `size_factors` (and set `gamma_scale` to bound any remaining unmeasured global shift).
 
@@ -385,33 +402,27 @@ All four examples generate small synthetic datasets, run in under 5 seconds on C
 
 ## Documentation & Deep Dives
 
-- **For Biostatisticians & Methodologists (6 Section-by-Section Craft Notes):** [`docs/methods/README.md`](https://github.com/bennybuoy/quickmaffs/blob/main/docs/methods/README.md) (what we tried, what broke, and the exact equations across all six sections)
-- **Technical Report (17-page PDF):** [`paper/QuickMAFFS_v1_Technical_Report.pdf`](https://github.com/bennybuoy/quickmaffs/blob/main/paper/QuickMAFFS_v1_Technical_Report.pdf)
+- **For Biostatisticians & Methodologists (7 Section-by-Section Craft Notes):** [`docs/methods/README.md`](https://github.com/bennybuoy/quickmaffs/blob/main/docs/methods/README.md) (what we tried, what broke, and the exact equations across Sections 1-7, including [`07_v11_formal_biostatistics_and_proofs.md`](https://github.com/bennybuoy/quickmaffs/blob/main/docs/methods/07_v11_formal_biostatistics_and_proofs.md))
+- **Technical Report (Part I, `v1.0.0`, 17-page PDF):** [`paper/QuickMAFFS_v1_Technical_Report.pdf`](https://github.com/bennybuoy/quickmaffs/blob/main/paper/QuickMAFFS_v1_Technical_Report.pdf)
+- **Formal Biostatistics & 14 Lean 4 Proofs Companion Paper (Part II, `v1.1.0`, 8-page PDF):** [`paper/QuickMAFFS_v1_1_Formal_Biostatistics.pdf`](https://github.com/bennybuoy/quickmaffs/blob/main/paper/QuickMAFFS_v1_1_Formal_Biostatistics.pdf)
 - **Full 9-Benchmark Validation Dossier:** [`docs/MASTER_VALIDATION_DOSSIER_PUBLIC.md`](https://github.com/bennybuoy/quickmaffs/blob/main/docs/MASTER_VALIDATION_DOSSIER_PUBLIC.md)
-- **Mathematical Method Receipts (`00` to `12`):** [`docs/math_receipts/INDEX.md`](https://github.com/bennybuoy/quickmaffs/blob/main/docs/math_receipts/INDEX.md)
+- **Mathematical Method Receipts (`00` to `16` + `v1.1.0` Formal Theorem Ledger):** [`docs/math_receipts/INDEX.md`](https://github.com/bennybuoy/quickmaffs/blob/main/docs/math_receipts/INDEX.md), [`docs/math_receipts/10_v11_formal_theorems_and_kernels.md`](https://github.com/bennybuoy/quickmaffs/blob/main/docs/math_receipts/10_v11_formal_theorems_and_kernels.md), and [`CHANGELOG.md`](https://github.com/bennybuoy/quickmaffs/blob/main/CHANGELOG.md)
 - **Verified Literature & Equation References:** [`docs/VERIFIED_REFERENCES.md`](https://github.com/bennybuoy/quickmaffs/blob/main/docs/VERIFIED_REFERENCES.md)
 - **Portable Agent Skill (for Claude Code, Codex, Antigravity, Cursor, OpenClaw, Hermes):** [`skills/quickmaffs/SKILL.md`](https://github.com/bennybuoy/quickmaffs/blob/main/skills/quickmaffs/SKILL.md)
 - **Coding Agent & Power-User Reference (exact schemas, flags, edge-case guards):** [`AGENTS.md`](https://github.com/bennybuoy/quickmaffs/blob/main/AGENTS.md)
 
 ---
 
-## Development Timeline & Acknowledgements
+## Acknowledgements
 
-QuickMAFFS was built independently from late November 2026 across bulk RNA-seq, oncology, streaming `.h5ad` single-cell, competing-risks/longitudinal survival, spatial transcriptomics, Perturb-seq, multiome, proteomics, and splicing. After OpenEvidence published `isocline` on 16 December 2026, we adopted and extended its continuous-manifold, Pairwise-Hodge, and asymmetric ASH ideas (under MIT Licence) as a seventh C++20 module:
+QuickMAFFS is an independent clean-room C99/C++20 implementation of foundational statistical methodology alongside our own cluster-robust, streaming, multi-omic, and formally verified extensions. Full peer-reviewed citations and DOIs appear in [`docs/VERIFIED_REFERENCES.md`](https://github.com/bennybuoy/quickmaffs/blob/main/docs/VERIFIED_REFERENCES.md) and [`paper/QuickMAFFS_v1_1_Formal_Biostatistics.pdf`](https://github.com/bennybuoy/quickmaffs/blob/main/paper/QuickMAFFS_v1_1_Formal_Biostatistics.pdf):
 
-| Date | Milestone |
-| :--- | :--- |
-| **30 Nov 2026** | Initial architecture and statistical specification drafted (Huberised NB-GLM, Bell-McCaffrey cluster-robust `CR2`, global RNA-load scale bounds `gamma_scale`). |
-| **4 Dec 2026** | Core native C++17/OpenMP engine, Python package, and initial core mathematical tests committed. |
-| **6-15 Dec 2026** | Built out clinical Fine-Gray survival and longitudinal landmarking, TMT/GH-16 MNAR proteomics, pan-cancer `SF3B1` splicing, spatial gradients, CRISPR Perturb-seq, single-cell multiome, Cancer Mode oncology, out-of-core million-cell `.h5ad` streaming, and standalone Base-R receipts. |
-| **16 Dec 2026 (`06:54-13:26 UTC`)** | Packaged as `QuickMAFFS v1.0.0` across 6 native libraries (expanded to 7 on 17 Dec), all 9 public benchmarks (including Cancer Mode), Linux x86-64 and Apple Silicon macOS wheels, and Zenodo draft DOI `10.5281/zenodo.25255461` (nearly 3 hours before OpenEvidence created `isocline` at `16:09 UTC` and released `v0.1.0` at `16:44 UTC` on 16 Dec 2026). |
-| **17 Dec 2026 (`01:04 UTC`)** | Upgraded the native core to C++20 and added a 7th library (`libquickmaffs_manifold`) integrating and extending `isocline`'s continuous-manifold, Pairwise-Hodge, and asymmetric ASH methods with bounded-RAM disk streaming, Huberised NB + Donor-CR2, and modal-ambiguity safety. |
-| **18-21 Dec 2026** | Landed multi-cohort field hardening (many-covariate C++20 Schur/Woodbury CR2, single-pass multi-contrast, `< 40 ms` VIF preflight, Student-t VB-EM + leak-free `LongitudinalTrajectoryEncoder`, 10/10-modality Base-R receipts, pan-cancer field fixes, `run_de_dataframe()`, thin R/Bioconductor `r/` package, and portable Agent Skill). |
-
-The continuous manifold geometry (within-donor state PCA, Coifman-Lafon `alpha = 1` landmark operator, within-donor tangent debiasing, direct standardisation, paired 2-pole smooth spectral modes, Weighted Simes omnibus, and Nystrom cell-level isoclines), the Pairwise-Hodge signed-NB-deviance shift estimator, and the asymmetric unimodal scale-mixture empirical-Bayes shrinkage in `libquickmaffs_manifold`, `quickmaffs/hodge_gauge.py`, and `quickmaffs/plugins/manifold.py` were inspired by Alexander Tarashansky and OpenEvidence's [`isocline`](https://github.com/openevidence/isocline) (MIT Licence). QuickMAFFS extends these methods with bounded-RAM chunked disk streaming, Fisher-consistent Huberised NB + exact Bell-McCaffrey Donor-CR2 variance, a Safe Modal-Ambiguity Guard near the 50% compositional cliff, exact deep-tail continued-fraction ASH moments and Stephens `s_value` computation, and a strict zero-SciPy C++20/OpenMP implementation.
+- **Foundational biostatistics & inference literature:** Smyth (2004, empirical Bayes moderated-t), McCarthy & Smyth (2009, composite-null TREAT), Robinson & Oshlack (2010, TMM), Law et al. (2014, mean-variance precision weighting), Phipson, Lee, Majewski, Alexander & Smyth (2016, Winsorised robust empirical Bayes), Bell & McCaffrey (2002) and Pustejovsky & Tipton (2018, CR2 cluster-robust Satterthwaite degrees of freedom), Kenward & Roger (1997, small-sample REML inference), Stephens (2017, adaptive shrinkage), Ignatiadis et al. (2016, independent hypothesis weighting), Benjamini & Heller (2008, partial conjunction), Fine & Gray (1999, competing risks), Cinelli & Hazlett (2020, omitted-variable sensitivity bounds), Neufeld et al. (2024, count thinning), Besag & Clifford (1991, sequential Monte Carlo), Barlow et al. (1972, PAVA isotonic regression), and DiDonato & Morris (1992, ACM TOMS Algorithm 708).
+- **MIT-licensed design inspiration:** The continuous manifold geometry (within-donor state PCA, Coifman-Lafon `alpha = 1` landmark operator, within-donor tangent debiasing, direct standardisation, paired 2-pole smooth spectral modes, Weighted Simes omnibus, and Nyström cell-level isoclines), the Pairwise-Hodge signed-NB-deviance shift estimator, and the asymmetric unimodal scale-mixture empirical-Bayes shrinkage in `libquickmaffs_manifold`, `quickmaffs/hodge_gauge.py`, and `quickmaffs/plugins/manifold.py` were inspired by Alexander Tarashansky and OpenEvidence's [`isocline`](https://github.com/openevidence/isocline) (MIT Licence), extended here with bounded-RAM chunked disk streaming, Fisher-consistent Huberised NB + exact Bell-McCaffrey Donor-CR2 variance, a Safe Modal-Ambiguity Guard near the 50% compositional cliff, exact deep-tail continued-fraction ASH moments and Stephens `s_value` computation, and a strict zero-SciPy C++20/OpenMP implementation.
+- **Third-party numerical constants & binary wheel runtimes:** `native/quickmaffs_robust_eb.c` (and its `r/src/` mirror) incorporates the Lanczos `lgamma` rational coefficients from CPython `Modules/mathmodule.c` (Copyright (c) 2001-2026 Python Software Foundation; PSF License 2.0). Prebuilt binary wheels bundle LLVM `libomp` on macOS (Apache-2.0 with LLVM Exception) and MinGW-w64 GCC runtime DLLs on Windows (GCC Runtime Library Exception 3.1; `libwinpthread` MIT/BSD).
 
 ---
 
 ## Citation & Licence
 
-`QuickMAFFS` is released under the [MIT Licence](https://github.com/bennybuoy/quickmaffs/blob/main/LICENSE) (Copyright (c) 2026 Ben Kamholtz). Citation metadata in CFF 1.2.0 format are in [`CITATION.cff`](https://github.com/bennybuoy/quickmaffs/blob/main/CITATION.cff).
+`QuickMAFFS` is released under the [MIT Licence](https://github.com/bennybuoy/quickmaffs/blob/main/LICENSE) (Copyright (c) 2026 Ben Kamholtz). Citation metadata in CFF 1.2.0 format are in [`CITATION.cff`](https://github.com/bennybuoy/quickmaffs/blob/main/CITATION.cff) (Zenodo Concept DOI: `10.5281/zenodo.25255460`, always resolving to the latest release; `v1.0.0` version DOI: `10.5281/zenodo.25255461`).

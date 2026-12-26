@@ -1,10 +1,7 @@
-"""PEP 517 setuptools build hook compiling QuickMAFFS C++20 native shared libraries.
+"""PEP 517 setuptools build hook compiling QuickMAFFS C99/C++20 native shared libraries.
 
-Compiles all ``native/quickmaffs_*.cpp`` targets (including ``libquickmaffs_core``,
-``libquickmaffs_sparse``, ``libquickmaffs_splicing``, ``libquickmaffs_linalg``,
-``libquickmaffs_exact``, ``libquickmaffs_survival``, and dynamically discovered
-targets such as ``quickmaffs_manifold.cpp`` -> ``libquickmaffs_manifold``) directly
-into ``<build_lib>/quickmaffs/_native/`` inside the wheel staging directory without
+Compiles all 16 C99 and C++20 native targets (7 C++20 + 9 C99) directly into
+``<build_lib>/quickmaffs/_native/`` inside the wheel staging directory without
 ever modifying the source tree.
 """
 from __future__ import annotations
@@ -45,11 +42,11 @@ def _shared_lib_filename(stem: str) -> str:
 
 
 def _discover_cpp_targets(native_dir: Path) -> list[tuple[Path, str]]:
-    """Discover all ``native/quickmaffs_*.cpp`` translation units deterministically."""
+    """Discover all QuickMAFFS C99 and C++20 translation units deterministically."""
     if not native_dir.is_dir():
         return []
     targets: list[tuple[Path, str]] = []
-    for src in sorted(native_dir.glob("quickmaffs_*.cpp")):
+    for src in sorted([*native_dir.glob("quickmaffs_*.cpp"), *native_dir.glob("quickmaffs_*.c")]):
         targets.append((src, _shared_lib_filename(src.stem)))
     return targets
 
@@ -78,14 +75,20 @@ def _detect_darwin_libomp_prefix() -> Path | None:
 
 
 def _build_compile_command(src: Path, out_path: Path, native_dir: Path, install_name: str | None = None) -> list[str]:
-    """Construct portable C++20 shared-library compiler invocation."""
+    """Construct portable C99 or C++20 shared-library compiler invocation."""
     machine = platform.machine().lower()
     is_x86_64 = machine in ("x86_64", "amd64")
     native_opt = os.environ.get("QUICKMAFFS_NATIVE_OPT", "0").strip() == "1"
-    extra_cxxflags = shlex.split(os.environ.get("CXXFLAGS", ""))
+    is_c = src.suffix == ".c"
+    standard = "-std=c99" if is_c else "-std=c++20"
+    split_posix = sys.platform != "win32"
+    extra_flags = shlex.split(os.environ.get("CFLAGS" if is_c else "CXXFLAGS", ""), posix=split_posix)
+    default = ("clang" if sys.platform == "darwin" else "gcc") if is_c else (
+        "clang++" if sys.platform == "darwin" else "g++"
+    )
+    compiler = shlex.split(os.environ.get("CC" if is_c else "CXX", default), posix=split_posix) or [default]
 
     if sys.platform == "darwin":
-        cxx = os.environ.get("CXX", "clang++")
         opt_flags = ["-O3", "-march=native"] if native_opt else (
             ["-O3", "-march=x86-64", "-mtune=generic"] if is_x86_64 else ["-O3"]
         )
@@ -102,41 +105,47 @@ def _build_compile_command(src: Path, out_path: Path, native_dir: Path, install_
             ]
         install_name_flags = [f"-Wl,-install_name,@loader_path/{install_name or out_path.name}"]
         cmd = [
-            cxx,
+            *compiler,
             *opt_flags,
-            "-std=c++20",
+            standard,
             "-fPIC",
             "-dynamiclib",
             *install_name_flags,
             f"-I{native_dir}",
             *omp_flags,
-            *extra_cxxflags,
+            *extra_flags,
             str(src),
             "-o",
             str(out_path),
         ]
         return cmd
 
+    no_openmp = os.environ.get("QUICKMAFFS_NO_OPENMP", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    )
     if sys.platform == "win32":
-        cxx = os.environ.get("CXX", "g++")
         opt_flags = ["-O3", "-march=native"] if native_opt else (
             ["-O3", "-march=x86-64", "-mtune=generic"] if is_x86_64 else ["-O3"]
         )
+        omp_flags = [] if no_openmp else ["-fopenmp"]
         return [
-            cxx,
+            *compiler,
             *opt_flags,
-            "-std=c++20",
+            standard,
             "-shared",
-            "-fopenmp",
+            "-Wl,--export-all-symbols",
+            *omp_flags,
             f"-I{native_dir}",
-            *extra_cxxflags,
+            *extra_flags,
             str(src),
+            "-lm",
             "-o",
             str(out_path),
         ]
 
     # Linux / POSIX default: portable x86-64 baseline with runtime FMV (AVX-512/AVX2/Scalar)
-    cxx_cmd = shlex.split(os.environ.get("CXX", "g++")) or ["g++"]
     if native_opt:
         opt_flags = ["-O3", "-march=native"]
     elif is_x86_64:
@@ -144,15 +153,16 @@ def _build_compile_command(src: Path, out_path: Path, native_dir: Path, install_
     else:
         opt_flags = ["-O3"]
 
+    omp_flags = [] if no_openmp else ["-fopenmp"]
     return [
-        *cxx_cmd,
+        *compiler,
         *opt_flags,
-        "-std=c++20",
+        standard,
         "-fPIC",
         "-shared",
-        "-fopenmp",
+        *omp_flags,
         f"-I{native_dir}",
-        *extra_cxxflags,
+        *extra_flags,
         str(src),
         "-lm",
         "-o",
@@ -207,7 +217,7 @@ class BuildNativePy(_build_py):
         targets = _discover_cpp_targets(native_dir)
         if not targets:
             raise RuntimeError(
-                f"No native/quickmaffs_*.cpp sources found in {native_dir}; "
+                f"No native C/C++ sources found in {native_dir}; "
                 "ensure native/ C++ sources are present in the source distribution "
                 "or set QUICKMAFFS_SKIP_NATIVE_BUILD=1."
             )

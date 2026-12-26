@@ -105,6 +105,12 @@ from .huber_nb import (
     _warn_continuous_heteroskedasticity,
     fit_huber_nb_glm,
 )
+from .ihw import (
+    compute_ortho_multi_features,
+    ihw_adjust,
+    independent_abundance_covariate,
+    np_lfdr_adjust,
+)
 from .inference import bh_adjust
 from .native_backend import (
     _validate_unit_ids,
@@ -2266,7 +2272,30 @@ def _evaluate_contrast_block_stage1(
         else:
             sq_bw = np.sqrt(np.maximum(bread_w, 0.0))
             K_g = sq_bw[:, :, None] * np.einsum("nf,gfj->gnj", X, B_half)  # (G, N, F)
-        Gamma_g = np.einsum("gnf,gqf->gnq", K_g, Vtw)  # (G, N, q)
+        n_ident = np.sum(pos_h, axis=1)
+        full_rk_hc2 = (n_ident == F) & valid_gene & replicated
+        if np.any(full_rk_hc2):
+            # Align full-rank unclustered HC2 onto consistent B_reg = (H + 1e-8 I)^-1
+            # (matching h_raw_all, huber_nb._sandwich_inputs, and C++ Path A/B to <1e-13).
+            K_g = K_g.copy()
+            Vtw_use = Vtw.copy()
+            idx_fr = np.flatnonzero(full_rk_hc2)
+            B_fr = 0.5 * (B_all[idx_fr] + np.swapaxes(B_all[idx_fr], 1, 2))
+            try:
+                L_fr = np.linalg.cholesky(B_fr)
+            except np.linalg.LinAlgError:
+                L_fr = None
+            if L_fr is not None:
+                sq_bw_fr = np.sqrt(np.maximum(bread_w[idx_fr], 0.0))
+                K_g[idx_fr] = sq_bw_fr[:, :, None] * np.einsum("nf,gfj->gnj", X, L_fr)
+                Vw_fr = np.einsum("qf,gfj->gqj", C_block, L_fr)
+                Om_fr = np.einsum("gqf,grf->gqr", Vw_fr, Vw_fr)
+                Om_fr = 0.5 * (Om_fr + np.swapaxes(Om_fr, 1, 2))
+                _, Om_ih_fr, _ = _spd_inv_sqrt(Om_fr)
+                Vtw_use[idx_fr] = np.einsum("gqr,grf->gqf", Om_ih_fr, Vw_fr)
+            Gamma_g = np.einsum("gnf,gqf->gnq", K_g, Vtw_use)  # (G, N, q)
+        else:
+            Gamma_g = np.einsum("gnf,gqf->gnq", K_g, Vtw)  # (G, N, q)
         g2_i = np.sum(Gamma_g * Gamma_g, axis=2)  # (G, N)
 
         act_i = g2_i > 1e-30
@@ -4766,6 +4795,9 @@ def run_multicontrast_cr2(
     eb_mode: str = "upward_safe",
     matrix_eb: bool = False,
     allow_underdispersion: bool = False,
+    fdr_method: str = "bh",
+    ortho_multi: str = "auto",
+    ihw_alpha: float = 0.05,
     fit: Mapping[str, np.ndarray] | None = None,
     max_iter: int = 50,
     tol: float = 1e-6,
@@ -4803,6 +4835,23 @@ def run_multicontrast_cr2(
             f"allow_underdispersion must be a bool, got {type(allow_underdispersion).__name__}."
         )
     allow_underdispersion = bool(allow_underdispersion)
+    if not isinstance(fdr_method, str) or fdr_method not in ("bh", "ihw", "np_lfdr"):
+        raise ValueError(f"fdr_method must be 'bh', 'ihw', or 'np_lfdr', got {fdr_method!r}.")
+    if not isinstance(ortho_multi, str) or ortho_multi not in ("off", "auto", "on"):
+        raise ValueError(f"ortho_multi must be 'off', 'auto', or 'on', got {ortho_multi!r}.")
+    if fdr_method == "ihw" and ortho_multi == "on":
+        raise ValueError(
+            "ortho_multi='on' cannot be combined with fdr_method='ihw'; "
+            "use fdr_method='np_lfdr' or fdr_method='bh'."
+        )
+    if isinstance(ihw_alpha, (bool, np.bool_, str, bytes)):
+        raise ValueError(f"ihw_alpha must be a float strictly in (0, 1), got {ihw_alpha!r}.")
+    try:
+        ihw_alpha_f = float(ihw_alpha)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"ihw_alpha must be a float strictly in (0, 1), got {ihw_alpha!r}.") from exc
+    if not np.isfinite(ihw_alpha_f) or not (0.0 < ihw_alpha_f < 1.0):
+        raise ValueError(f"ihw_alpha must be strictly in (0, 1), got {ihw_alpha!r}.")
     _validate_fit_params(c_huber=c_huber, max_iter=max_iter, n_threads=n_threads)
 
     Y = np.asarray(counts, dtype=np.float64)
@@ -4942,6 +4991,9 @@ def run_multicontrast_cr2(
                         eb_mode=eb_mode,
                         matrix_eb=False,
                         allow_underdispersion=allow_underdispersion,
+                        fdr_method=fdr_method,
+                        ortho_multi=ortho_multi,
+                        ihw_alpha=ihw_alpha_f,
                         norm_method=norm_method,
                         fit=None,
                         max_iter=max_iter,
@@ -6430,6 +6482,20 @@ def run_multicontrast_cr2(
     contrast_p_raw = np.ones((G, q_orig), dtype=np.float64)
     contrast_q_fdr = np.ones((G, q_orig), dtype=np.float64)
     contrast_testable = np.zeros((G, q_orig), dtype=bool)
+    use_np_any = (fdr_method == "np_lfdr") or (fdr_method == "bh" and ortho_multi == "on")
+    use_ihw_any = fdr_method == "ihw"
+    cov_ihw_mc = (
+        independent_abundance_covariate(
+            np.where(invalid_input[:, None], 0.0, Y),
+            size_factors=sf if (log_offset is None or (off.ndim == 1 and off_ok)) else None,
+        )
+        if use_ihw_any
+        else None
+    )
+    if cov_ihw_mc is not None and has_invalid:
+        cov_ihw_mc = np.where(invalid_input, np.nan, cov_ihw_mc)
+    ortho_multi_info_list: list[dict[str, object] | None] = [None] * q_orig
+    np_lfdr_info_list: list[dict[str, object] | None] = [None] * q_orig
 
     for r in range(q_orig):
         c_scale = float(row_c_scales[r])
@@ -6483,11 +6549,75 @@ def run_multicontrast_cr2(
             contrast_t_stat[invalid_input, r] = np.nan
             contrast_df_eff[invalid_input, r] = np.nan
             contrast_p_raw[invalid_input, r] = np.nan
-        contrast_q_fdr[:, r] = np.where(
-            (~tm_r) & np.isfinite(contrast_p_raw[:, r]),
-            1.0,
-            bh_adjust(np.where(tm_r, contrast_p_raw[:, r], np.nan)),
-        )
+
+        if use_np_any:
+            om_r = compute_ortho_multi_features(
+                Y,
+                X_in,
+                C_orig[r],
+                log_offset=off,
+                clusters=clusters_eff,
+                ortho_multi=ortho_multi,
+                valid_mask=~invalid_input,
+            )
+            if fdr_method == "bh" and not bool(om_r["active"]):
+                # Exact 0.0-ULP no-op on 2-group / zero-off-target contrasts
+                contrast_q_fdr[:, r] = np.where(
+                    (~tm_r) & np.isfinite(contrast_p_raw[:, r]),
+                    1.0,
+                    bh_adjust(np.where(tm_r, contrast_p_raw[:, r], np.nan)),
+                )
+                ortho_multi_info_list[r] = {
+                    "active": False,
+                    "r_aux": 0,
+                    "ortho_overlap": False,
+                    "max_beta_norm": 0.0,
+                    "null_budget": 1.0,
+                    "directional_active": False,
+                    "mode": ortho_multi,
+                }
+            else:
+                np_r = np_lfdr_adjust(
+                    contrast_t_stat[:, r],
+                    contrast_df_eff[:, r],
+                    contrast_p_raw[:, r],
+                    blind_se=om_r["blind_se"],
+                    covariates=om_r["cov_base"],
+                    ortho_U=om_r["U"],
+                    ortho_valid=om_r["om_valid"],
+                    alpha=ihw_alpha_f,
+                    high_disp=float(om_r["high_disp"]),
+                    testable=tm_r,
+                )
+                contrast_q_fdr[:, r] = np.where(
+                    (~tm_r) & np.isfinite(contrast_p_raw[:, r]),
+                    1.0,
+                    np_r["q_np"],
+                )
+                np_lfdr_info_list[r] = np_r
+                ortho_multi_info_list[r] = {
+                    "active": bool(om_r["active"]),
+                    "r_aux": int(om_r["r_aux"]),
+                    "ortho_overlap": bool(om_r["ortho_overlap"]),
+                    "max_beta_norm": float(np_r["max_beta_norm"]),
+                    "null_budget": float(np_r["null_budget"]),
+                    "directional_active": bool(np_r["directional_active"]),
+                    "mode": ortho_multi,
+                }
+        elif use_ihw_any:
+            assert cov_ihw_mc is not None
+            ihw_r = ihw_adjust(contrast_p_raw[:, r], cov_ihw_mc, alpha=ihw_alpha_f, testable=tm_r)
+            contrast_q_fdr[:, r] = np.where(
+                (~tm_r) & np.isfinite(contrast_p_raw[:, r]),
+                1.0,
+                ihw_r["q_ihw"],
+            )
+        else:
+            contrast_q_fdr[:, r] = np.where(
+                (~tm_r) & np.isfinite(contrast_p_raw[:, r]),
+                1.0,
+                bh_adjust(np.where(tm_r, contrast_p_raw[:, r], np.nan)),
+            )
 
     if (
         fit is None
@@ -6533,6 +6663,9 @@ def run_multicontrast_cr2(
         "n_clusters": int(P_global),
         "fit": fit_dict,
     }
+    if use_np_any:
+        out_mc["ortho_multi_info"] = ortho_multi_info_list
+        out_mc["np_lfdr_info"] = np_lfdr_info_list
     if eb_mode == "matrix_eb":
         out_mc["matrix_eb_info"] = omni["matrix_eb_info"]
     return out_mc

@@ -31,10 +31,12 @@
 #else
 #define QUICKMAFFS_TARGET_CLONES
 #endif
-#elif __GNUC__ >= 11
+#elif defined(__ELF__) && __GNUC__ >= 11
 #define QUICKMAFFS_TARGET_CLONES __attribute__((target_clones("arch=x86-64-v4,arch=x86-64-v3,default")))
-#else
+#elif defined(__ELF__)
 #define QUICKMAFFS_TARGET_CLONES __attribute__((target_clones("avx512f,avx2,default")))
+#else
+#define QUICKMAFFS_TARGET_CLONES
 #endif
 #define QUICKMAFFS_TARGET_AVX512DQ __attribute__((target("avx512f,avx512dq,fma")))
 #define QUICKMAFFS_TARGET_AVX512DQ_INLINE [[maybe_unused]] __attribute__((target("avx512f,avx512dq,fma"), always_inline)) inline
@@ -124,21 +126,42 @@ constexpr double PI = 3.141592653589793238462643383279502884;
 constexpr double LN_2 = 0.693147180559945309417232121458176568;
 constexpr double CR2_UNIT_LEV_CUTOFF = 1.0 - 1e-6 - 64.0 * std::numeric_limits<double>::epsilon();
 
-inline double lgamma_exact(double x) {
-#if defined(__GLIBC__)
-    int sgn = 0;
-    return lgamma_r(x, &sgn);
-#else
-    return std::lgamma(x);
-#endif
-}
-
 inline long double lgammal_exact(long double x) {
 #if defined(__GLIBC__) && defined(_GNU_SOURCE)
     int sgn = 0;
     return lgammal_r(x, &sgn);
+#elif defined(_WIN32)
+    // Bypass UCRT's 53-bit double lgamma fallback so MinGW-w64 keeps full 80-bit precision.
+    if (!(x > 0.0L) || !std::isfinite(x)) return std::lgammal(x);
+    long double shift = 0.0L;
+    long double y = x;
+    while (y < 16.0L) {
+        shift += std::log(y);
+        y += 1.0L;
+    }
+    constexpr long double HALF_LOG_2PI = 0.91893853320467274178032973640561763986L;
+    const long double inv = 1.0L / y;
+    const long double inv2 = inv * inv;
+    const long double series = inv * (
+        (1.0L / 12.0L) - inv2 * (
+        (1.0L / 360.0L) - inv2 * (
+        (1.0L / 1260.0L) - inv2 * (
+        (1.0L / 1680.0L) - inv2 * (
+        (1.0L / 1188.0L) - inv2 * (691.0L / 360360.0L))))));
+    return (y - 0.5L) * std::log(y) - y + HALF_LOG_2PI + series - shift;
 #else
     return std::lgammal(x);
+#endif
+}
+
+inline double lgamma_exact(double x) {
+#if defined(__GLIBC__)
+    int sgn = 0;
+    return lgamma_r(x, &sgn);
+#elif defined(_WIN32)
+    return static_cast<double>(lgammal_exact(static_cast<long double>(x)));
+#else
+    return std::lgamma(x);
 #endif
 }
 
@@ -226,8 +249,76 @@ inline double betacf(double a, double b, double x) {
     return h;
 }
 
-inline void betainc_both(double a, double b, double x, double omx, double& out_cdf, double& out_sf,
-                         double log_beta_inv = NAN) {
+inline double stirling_corr_f64(double u) {
+    const double inv = 1.0 / u;
+    const double inv2 = inv * inv;
+    return inv * (
+        (1.0 / 12.0) + inv2 * (
+        (-1.0 / 360.0) + inv2 * (
+        (1.0 / 1260.0) + inv2 * (
+        (-1.0 / 1680.0) + inv2 * (
+        (1.0 / 1188.0) - inv2 * (691.0 / 360360.0))))));
+}
+
+inline double log1p_minus_x_f64(double t) {
+    if (std::abs(t) < 0.15) {
+        double total = 0.0;
+        double pow_t = -t * t;
+        for (int k = 2; k < 28; ++k) {
+            const double term = pow_t / static_cast<double>(k);
+            total += term;
+            if (std::abs(term) <= std::abs(total) * 1e-16) break;
+            pow_t *= -t;
+        }
+        return total;
+    }
+    return std::log1p(t) - t;
+}
+
+// Cancellation-free log(z^a * w^b / B(a, b)) in pure 53-bit IEEE double (DiDonato & Morris 1992).
+// Eliminates lgamma(a+b) - lgamma(a) - lgamma(b) cancellation even under 53-bit x87 FPU (Windows UCRT)
+// and 64-bit long double (arm64).
+inline double log_beta_term_f64(double a, double b, double z, double w) {
+    const double z_safe = std::max(z, 1e-300);
+    const double w_safe = std::max(w, 1e-300);
+    const double log_z = (z < 0.5) ? std::log(z_safe) : std::log1p(-w);
+    const double log_w = (w < 0.5) ? std::log(w_safe) : std::log1p(-z);
+    if (a < 10.0 && b < 10.0) {
+        return lgamma_exact(a + b) - lgamma_exact(a) - lgamma_exact(b) + a * log_z + b * log_w;
+    }
+    if (a >= 10.0 && b >= 10.0) {
+        const double ab = a + b;
+        const double p = a / ab;
+        const double q = b / ab;
+        const double delta = (z < 0.5) ? (z - p) : (q - w);
+        const double tp = delta / p;
+        const double tq = -delta / q;
+        const double term_a = (std::abs(tp) < 0.15) ? (a * log1p_minus_x_f64(tp)) : (a * (log_z - std::log(p) - tp));
+        const double term_b = (std::abs(tq) < 0.15) ? (b * log1p_minus_x_f64(tq)) : (b * (log_w - std::log(q) - tq));
+        const double pref = 0.5 * std::log((a * b) / (2.0 * PI * ab));
+        const double corr = stirling_corr_f64(ab) - stirling_corr_f64(a) - stirling_corr_f64(b);
+        return pref + corr + term_a + term_b;
+    }
+    if (a >= 10.0) {
+        const double r = b / a;
+        const double lg_diff = (b - 0.5) * std::log1p(r)
+                             + a * log1p_minus_x_f64(r)
+                             + stirling_corr_f64(a + b) - stirling_corr_f64(a);
+        const double aw = a * w;
+        const double log_aw = (aw > 0.0 && std::isfinite(aw)) ? std::log(aw) : (std::log(a) + log_w);
+        return lg_diff - lgamma_exact(b) + a * log_z + b * log_aw;
+    }
+    const double r = a / b;
+    const double lg_diff = (a - 0.5) * std::log1p(r)
+                         + b * log1p_minus_x_f64(r)
+                         + stirling_corr_f64(a + b) - stirling_corr_f64(b);
+    const double bz = b * z;
+    const double log_bz = (bz > 0.0 && std::isfinite(bz)) ? std::log(bz) : (std::log(b) + log_z);
+    return lg_diff - lgamma_exact(a) + b * log_w + a * log_bz;
+}
+
+inline void betainc_both_from_log_bt(double a, double b, double x, double omx, double log_bt,
+                                     double& out_cdf, double& out_sf) {
     if (x <= 0.0) {
         out_cdf = 0.0;
         out_sf = 1.0;
@@ -238,14 +329,6 @@ inline void betainc_both(double a, double b, double x, double omx, double& out_c
         out_sf = 0.0;
         return;
     }
-    const double log_x = (omx < 0.5) ? std::log1p(-omx) : std::log(x);
-    const double log_omx = (x < 0.5) ? std::log1p(-x) : std::log(omx);
-    if (std::isnan(log_beta_inv)) {
-        log_beta_inv = static_cast<double>(lgammal_fast(static_cast<long double>(a) + static_cast<long double>(b))
-                                           - lgammal_fast(static_cast<long double>(a))
-                                           - lgammal_fast(static_cast<long double>(b)));
-    }
-    const double log_bt = static_cast<double>(log_beta_inv) + a * log_x + b * log_omx;
     const bool left = (x < (a + 1.0) / (a + b + 2.0));
     if (log_bt < -760.0) {
         out_cdf = left ? 0.0 : 1.0;
@@ -277,6 +360,29 @@ inline void betainc_both(double a, double b, double x, double omx, double& out_c
         out_sf = sf;
         out_cdf = std::clamp(1.0 - sf, 0.0, 1.0);
     }
+}
+
+inline void betainc_both(double a, double b, double x, double omx, double& out_cdf, double& out_sf,
+                         double log_beta_inv = NAN) {
+    if (x <= 0.0) {
+        out_cdf = 0.0;
+        out_sf = 1.0;
+        return;
+    }
+    if (omx <= 0.0) {
+        out_cdf = 1.0;
+        out_sf = 0.0;
+        return;
+    }
+    double log_bt;
+    if (std::isnan(log_beta_inv)) {
+        log_bt = log_beta_term_f64(a, b, x, omx);
+    } else {
+        const double log_x = (omx < 0.5) ? std::log1p(-omx) : std::log(x);
+        const double log_omx = (x < 0.5) ? std::log1p(-x) : std::log(omx);
+        log_bt = log_beta_inv + a * log_x + b * log_omx;
+    }
+    betainc_both_from_log_bt(a, b, x, omx, log_bt, out_cdf, out_sf);
 }
 
 inline double betainc_pair(double a, double b, double x, double omx) {
@@ -417,15 +523,14 @@ inline double student_t_sf(double t_val, double df, double log_beta_inv = NAN, d
     if (x <= 0.0) return (t_val >= 0.0) ? 0.0 : 1.0;
     if (omx <= 0.0) return 0.5;
     const double a = 0.5 * df;
-    const double log_x = (omx < 0.5) ? std::log1p(-omx) : std::log(x);
-    const double log_omx = (x < 0.5) ? std::log1p(-x) : std::log(omx);
+    double log_bt;
     if (std::isnan(log_beta_inv)) {
-        log_beta_inv = static_cast<double>(
-            lgammal_fast(static_cast<long double>(a) + 0.5L)
-            - lgammal_fast(static_cast<long double>(a))
-            - lgammal_fast(0.5L));
+        log_bt = log_beta_term_f64(a, 0.5, x, omx);
+    } else {
+        const double log_x = (omx < 0.5) ? std::log1p(-omx) : std::log(x);
+        const double log_omx = (x < 0.5) ? std::log1p(-x) : std::log(omx);
+        log_bt = log_beta_inv + a * log_x + 0.5 * log_omx;
     }
-    const double log_bt = log_beta_inv + a * log_x + 0.5 * log_omx;
     // Exact rigorous bound: 0 <= I_x(a, 1/2) <= exp(log_bt) / (a * omx) for all a > 0, x in (0, 1).
     const double log_ub = log_bt - std::log(a * omx);
     if (t_val < 0.0 && log_ub < -42.0) {
@@ -1862,7 +1967,7 @@ QUICKMAFFS_TARGET_AVX512DQ_INLINE void avx512_nb_boundary_betainc_batch8(
 ) {
     alignas(64) double a_cf[8], b_cf[8], x_cf[8], bt_arr[8], kf_arr[8];
     uint8_t is_left[8];
-    const long double th_ld = static_cast<long double>(theta);
+    (void)lg_theta;
     for (size_t j = 0; j < 8; ++j) {
         if (!((active >> j) & 1u) || k_arr[j] < 0) {
             out_f0[j] = 0.0;
@@ -1879,19 +1984,11 @@ QUICKMAFFS_TARGET_AVX512DQ_INLINE void avx512_nb_boundary_betainc_batch8(
         const double denom = 1.0 + pm;
         const double p = 1.0 / denom;
         const double q = pm / denom;
-        const double log_p = -std::log1p(pm);
-        const double log_q = std::log(std::max(q, 1e-300));
-        const long double kf_ld = static_cast<long double>(kf);
-        const long double lg_k1 = lgammal_fast(kf_ld + 1.0L);
-        const long double lg_kt = lgammal_fast(kf_ld + th_ld);
-        const long double lg_pmf = lg_kt - lg_k1 - lg_theta;
-        const double log_beta_inv = static_cast<double>(lg_pmf + std::log(kf_ld + th_ld));
-        const double lpmf = static_cast<double>(lg_pmf) + theta * log_p + kf * log_q;
-        const double pmf = (lpmf > -740.0) ? std::exp(lpmf) : 0.0;
-        out_B[j] = (1.0 + phi * kf) * pmf;
-
-        const double log_bt = log_beta_inv + theta * log_p + (kf + 1.0) * log_q;
         const double b_param = kf + 1.0;
+        const double log_bt = log_beta_term_f64(theta, b_param, p, q);
+        const double log_B = log_bt + std::log1p(pm) - std::log(mu);
+        out_B[j] = (log_B > -740.0) ? std::exp(log_B) : 0.0;
+
         const bool left = (p < (theta + 1.0) / (theta + b_param + 2.0));
         if (log_bt < -740.0) {
             out_f0[j] = left ? 0.0 : 1.0;
@@ -2093,25 +2190,23 @@ QUICKMAFFS_TARGET_AVX512DQ_INLINE void avx512_nb_boundary_betainc_pair8(
     alignas(64) double a1[8], b1[8], x1[8], bt1[8], kf1[8];
     uint8_t left0[8], left1[8];
     __mmask8 act0 = act2_in, act1 = act1_in;
-    const long double th_ld = static_cast<long double>(theta);
+    (void)lg_theta;
 
-    // Vectorized p, q, log_p, log_q shared between k2 and k1
+    // Vectorized p, q, log1p(pm) shared between k2 and k1
     const __m512d v1 = _mm512_set1_pd(1.0);
     const __m512d vpm = _mm512_mul_pd(_mm512_set1_pd(phi), _mm512_load_pd(mu_arr));
     const __m512d vden = _mm512_add_pd(v1, vpm);
     const __m512d vp = avx512_rcp_exact(vden);
     const __m512d vq = _mm512_mul_pd(vpm, vp);
-    const __m512d vlog_p = _mm512_sub_pd(_mm512_setzero_pd(), avx512_log1p_exact(vpm, vp));
-    const __m512d vlog_q = avx512_log_exact(_mm512_max_pd(vq, _mm512_set1_pd(1e-300)));
-    alignas(64) double p_a[8], q_a[8], lp_a[8], lq_a[8];
+    const __m512d vlog_den = avx512_log1p_exact(vpm, vp);
+    alignas(64) double p_a[8], q_a[8], lden_a[8];
     _mm512_store_pd(p_a, vp);
     _mm512_store_pd(q_a, vq);
-    _mm512_store_pd(lp_a, vlog_p);
-    _mm512_store_pd(lq_a, vlog_q);
+    _mm512_store_pd(lden_a, vlog_den);
 
     for (size_t j = 0; j < 8; ++j) {
-        const double p = p_a[j], q = q_a[j], log_p = lp_a[j], log_q = lq_a[j];
-        const double th_lp = theta * log_p;
+        const double p = p_a[j], q = q_a[j];
+        const double log_b_shift = lden_a[j] - std::log(mu_arr[j]);
         // k2 lane
         if (!((act0 >> j) & 1u) || k2_arr[j] < 0) {
             f0_2[j] = 0.0; sf0_2[j] = 1.0; B2[j] = 0.0;
@@ -2120,16 +2215,10 @@ QUICKMAFFS_TARGET_AVX512DQ_INLINE void avx512_nb_boundary_betainc_pair8(
         } else {
             const double kf = static_cast<double>(k2_arr[j]);
             kf0[j] = kf;
-            const long double kf_ld = static_cast<long double>(kf);
-            long double l_kt = 0.0L;
-            const long double lg_kt = lgammal_fast_and_log(kf_ld + th_ld, l_kt);
-            const long double lg_pmf = lg_kt - lgammal_int_plus1(k2_arr[j]) - lg_theta;
-            const double log_beta_inv = static_cast<double>(lg_pmf + l_kt);
-            const double lpmf = static_cast<double>(lg_pmf) + th_lp + kf * log_q;
-            const double pmf = (lpmf > -740.0) ? std::exp(lpmf) : 0.0;
-            B2[j] = (1.0 + phi * kf) * pmf;
-            const double log_bt = log_beta_inv + th_lp + (kf + 1.0) * log_q;
             const double b_param = kf + 1.0;
+            const double log_bt = log_beta_term_f64(theta, b_param, p, q);
+            const double log_B = log_bt + log_b_shift;
+            B2[j] = (log_B > -740.0) ? std::exp(log_B) : 0.0;
             const bool is_l = (p < (theta + 1.0) / (theta + b_param + 2.0));
             if (log_bt < -740.0) {
                 f0_2[j] = is_l ? 0.0 : 1.0;
@@ -2152,16 +2241,10 @@ QUICKMAFFS_TARGET_AVX512DQ_INLINE void avx512_nb_boundary_betainc_pair8(
         } else {
             const double kf = static_cast<double>(k1_arr[j]);
             kf1[j] = kf;
-            const long double kf_ld = static_cast<long double>(kf);
-            long double l_kt = 0.0L;
-            const long double lg_kt = lgammal_fast_and_log(kf_ld + th_ld, l_kt);
-            const long double lg_pmf = lg_kt - lgammal_int_plus1(k1_arr[j]) - lg_theta;
-            const double log_beta_inv = static_cast<double>(lg_pmf + l_kt);
-            const double lpmf = static_cast<double>(lg_pmf) + th_lp + kf * log_q;
-            const double pmf = (lpmf > -740.0) ? std::exp(lpmf) : 0.0;
-            B1[j] = (1.0 + phi * kf) * pmf;
-            const double log_bt = log_beta_inv + th_lp + (kf + 1.0) * log_q;
             const double b_param = kf + 1.0;
+            const double log_bt = log_beta_term_f64(theta, b_param, p, q);
+            const double log_B = log_bt + log_b_shift;
+            B1[j] = (log_B > -740.0) ? std::exp(log_B) : 0.0;
             const bool is_l = (p < (theta + 1.0) / (theta + b_param + 2.0));
             if (log_bt < -740.0) {
                 f0_1[j] = is_l ? 0.0 : 1.0;
@@ -2623,21 +2706,13 @@ inline void nb_boundary_cdf_sf_B_cached(
             }
         }
     }
+    (void)lg_theta_hint;
     const double p = 1.0 / denom;
     const double q = (phi * mu) / denom;
-    const long double th_ld = static_cast<long double>(theta);
-    const long double kf_ld = static_cast<long double>(kf);
-    const long double lg_theta = (theta_hint > 0.0) ? lg_theta_hint : lgammal_fast(th_ld);
-    const long double lg_k1 = lgammal_fast(kf_ld + 1.0L);
-    const long double lg_kt = lgammal_fast(kf_ld + th_ld);
-    const long double lg_pmf = lg_kt - lg_k1 - lg_theta;
-    const double log_beta_inv = static_cast<double>(lg_pmf + std::log(kf_ld + th_ld));
-    betainc_both(theta, kf + 1.0, p, q, out_f0, out_sf0, log_beta_inv);
-    const double log_p = -std::log1p(phi * mu);
-    const double log_q = std::log(std::max(q, 1e-300));
-    const double lpmf = static_cast<double>(lg_pmf) + theta * log_p + kf * log_q;
-    const double pmf = (lpmf > -740.0) ? std::exp(lpmf) : 0.0;
-    out_B = (1.0 + phi * kf) * pmf;
+    const double log_bt = log_beta_term_f64(theta, kf + 1.0, p, q);
+    betainc_both_from_log_bt(theta, kf + 1.0, p, q, log_bt, out_f0, out_sf0);
+    const double log_B = log_bt + std::log1p(phi * mu) - std::log(mu);
+    out_B = (log_B > -740.0) ? std::exp(log_B) : 0.0;
 }
 
 [[maybe_unused]] inline void nb_boundary_cdf_sf_B(
@@ -3027,7 +3102,9 @@ struct HuberMomentLut {
         tab_r1m_T.resize(NP * NU);
         tab_r2m.resize(NU * NP);
         tab_m3.resize(NU * NP);
+#ifdef _OPENMP
         #pragma omp parallel for schedule(static) num_threads(eff_threads)
+#endif
         for (size_t iu = 0; iu < NU; ++iu) {
             const double lmu = LOG_MU_MIN + static_cast<double>(iu) / INV_DU;
             const double mu = std::exp(lmu);
@@ -4634,7 +4711,9 @@ std::vector<double> compute_sample_weights_omp(
     std::vector<double> thread_sq(static_cast<size_t>(n_th) * n, 0.0);
     std::vector<size_t> thread_expr(static_cast<size_t>(n_th), 0);
 
+#ifdef _OPENMP
     #pragma omp parallel num_threads(n_th)
+#endif
     {
 #ifdef _OPENMP
         const int tid = omp_get_thread_num();
@@ -4648,7 +4727,9 @@ std::vector<double> compute_sample_weights_omp(
         std::vector<uint8_t> phi_in_lut(k_count, 0);
         size_t local_expr = 0;
 
+#ifdef _OPENMP
         #pragma omp for schedule(static)
+#endif
         for (size_t g = 0; g < g_count; ++g) {
             if (!valid_gene[g]) continue;
             const double* y_raw = counts + g * n;
@@ -8186,7 +8267,9 @@ static std::vector<double> compute_sample_weights_schur_omp(
     std::vector<double> thread_sq(static_cast<size_t>(n_th) * n, 0.0);
     std::vector<size_t> thread_expr(static_cast<size_t>(n_th), 0);
 
+#ifdef _OPENMP
     #pragma omp parallel num_threads(n_th)
+#endif
     {
 #ifdef _OPENMP
         const int tid = omp_get_thread_num();
@@ -8200,7 +8283,9 @@ static std::vector<double> compute_sample_weights_schur_omp(
         std::vector<uint8_t> phi_in_lut(k_count, 0);
         size_t local_expr = 0;
 
+#ifdef _OPENMP
         #pragma omp for schedule(static)
+#endif
         for (size_t g = 0; g < g_count; ++g) {
             if (!valid_gene[g]) continue;
             const double* y_raw = counts + g * n;
@@ -9155,7 +9240,9 @@ static int fit_nb_layout_schur(
     std::vector<int32_t> n_iter(g_count, 0);
 
     // PASS 1: Exact OLS init in Q + 2-step warm-start + initial dispersion
+#ifdef _OPENMP
     #pragma omp parallel num_threads(eff_threads)
+#endif
     {
         SchurFeWorkspace ws(schur, static_cast<int>(std::max<size_t>(k_count, 4)));
         std::vector<double> z_buf(n), mu_buf(n), eta_buf(n), g_sc_buf(n, 0.0), bw_buf(n, 0.0);
@@ -9163,7 +9250,9 @@ static int fit_nb_layout_schur(
         std::vector<double> g1(r1s), g2(p2s), d1(r1s), d2(p2s);
         PhiScratch psc;
 
+#ifdef _OPENMP
         #pragma omp for schedule(dynamic, 16)
+#endif
         for (size_t g = 0; g < g_count; ++g) {
             const double* y_raw = counts_ptr + g * n;
             const double* off_g = log_offset_ptr + (off_2d ? g * n : 0);
@@ -9350,7 +9439,9 @@ static int fit_nb_layout_schur(
         std::vector<double> sw_hw(n);
         for (size_t i = 0; i < n; ++i) sw_hw[i] = sample_w[i] * hw_eff[i];
 
+#ifdef _OPENMP
         #pragma omp parallel num_threads(eff_threads)
+#endif
         {
             SchurFeWorkspace ws(schur, static_cast<int>(std::max<size_t>(k_count, 4)));
             std::vector<double> g1(r1s), g2(p2s), d1(r1s), d2(p2s), inv_phi_g(k_count);
@@ -9360,7 +9451,9 @@ static int fit_nb_layout_schur(
             std::vector<double> m_slices(lut_huber.enabled ? k_count * HuberMomentLut::NU : 0);
             std::vector<uint8_t> phi_in_lut(k_count, 0);
 
+#ifdef _OPENMP
             #pragma omp for schedule(dynamic, 16)
+#endif
             for (size_t g = 0; g < g_count; ++g) {
                 if (converged[g]) continue;
                 const double* y_raw = counts_ptr + g * n;
@@ -9487,7 +9580,9 @@ static int fit_nb_layout_schur(
         std::vector<double> sw_hw_ref(n);
         for (size_t i = 0; i < n; ++i) sw_hw_ref[i] = sample_w[i] * hw_eff[i];
 
+#ifdef _OPENMP
         #pragma omp parallel num_threads(eff_threads)
+#endif
         {
             SchurFeWorkspace ws(schur, static_cast<int>(std::max<size_t>(k_count, 4)));
             std::vector<double> mu_buf(n), eta_buf(n), bw_buf(n), bw_eff(use_buckets ? n : 0, 0.0);
@@ -9497,7 +9592,9 @@ static int fit_nb_layout_schur(
             std::vector<uint8_t> phi_in_lut(k_count, 0);
             PhiScratch psc;
 
+#ifdef _OPENMP
             #pragma omp for schedule(dynamic, 16)
+#endif
             for (size_t g = 0; g < g_count; ++g) {
                 if (!valid_gene[g]) continue;
                 if (!force_all && phi_done[g]) continue;
@@ -9650,7 +9747,9 @@ static int fit_nb_layout_schur(
     const size_t z_cols = has_clusters ? p_clusters : n;
     if (out_z_scores) std::fill_n(out_z_scores, g_count * z_cols, 0.0);
 
+#ifdef _OPENMP
     #pragma omp parallel num_threads(eff_threads)
+#endif
     {
         SchurFeWorkspace ws(schur, static_cast<int>(std::max<size_t>(k_count, 4)));
         SchurCr2Scratch cr2_sc;
@@ -9668,7 +9767,9 @@ static int fit_nb_layout_schur(
         std::vector<size_t> active_groups, active_column(k_count, 0);
         std::vector<double> sys_mat, sys_rhs, sys_sol, sys_work, sys_wb;
 
+#ifdef _OPENMP
         #pragma omp for schedule(dynamic, 16)
+#endif
         for (size_t g = 0; g < g_count; ++g) {
             if (!valid_gene[g]) continue;
             const double* y_raw = counts_ptr + g * n;
@@ -10137,11 +10238,15 @@ static int fit_nb_layout_schur(
                 if (!vals.empty()) trend_by_bin[b_idx][k] = median_vec(vals);
             }
         }
+#ifdef _OPENMP
         #pragma omp parallel num_threads(eff_threads)
+#endif
         {
             SchurFeWorkspace ws_t(schur, 4);
             std::vector<double> eta_t(n), w_tr(n), d1_t(r1s), d2_t(p2s);
+#ifdef _OPENMP
             #pragma omp for schedule(static)
+#endif
             for (size_t g = 0; g < g_count; ++g) {
                 if (!eb_apply_mask[g]) continue;
                 const auto& trend = trend_by_bin[stratum[g]];
@@ -10397,10 +10502,14 @@ static int fit_nb_layout_schur(
                 }
                 size_factor /= static_cast<double>(p_clusters - rank_c);
                 std::vector<double> w_gene(g_count, 0.0), b_gene(g_count, 0.0);
+#ifdef _OPENMP
                 #pragma omp parallel num_threads(eff_threads)
+#endif
                 {
                     std::vector<double> residual(n), eta_r(n), means(p_clusters), c1(r1s), c2(p2s), y_perm_rho(use_buckets ? n : 0);
+#ifdef _OPENMP
                     #pragma omp for schedule(static)
+#endif
                     for (size_t g = 0; g < g_count; ++g) {
                         if (!valid_conv[g] || is_separated[g]) continue;
                         const double* y_raw = counts_ptr + g * n;
@@ -10461,7 +10570,9 @@ static int fit_nb_layout_schur(
         for (double v : c_q1) c_norm2_q += v * v;
         for (double v : c_q2) c_norm2_q += v * v;
 
+#ifdef _OPENMP
         #pragma omp parallel num_threads(eff_threads)
+#endif
         {
             SchurFeWorkspace ws(schur, 4);
             SchurCr2Scratch cr2_sc;
@@ -10535,7 +10646,9 @@ static int fit_nb_layout_schur(
                 return firth_ok;
             };
 
+#ifdef _OPENMP
             #pragma omp for schedule(dynamic, 8)
+#endif
             for (size_t ti = 0; ti < sep_targets.size(); ++ti) {
                 const size_t g = sep_targets[ti];
                 const double* y_raw = counts_ptr + g * n;
@@ -10854,7 +10967,9 @@ int quickmaffs_nb_huber_moments_ext_vec_c_f64(
     if (need_r12 && (!out_r1m || !out_r2m)) return -1;
     if (len == 0) return 0;
     const double c_scalar = c_is_scalar ? c_ptr[0] : 0.0;
+#ifdef _OPENMP
     #pragma omp parallel for schedule(static) if (len > 4096)
+#endif
     for (size_t i = 0; i < len; ++i) {
         const double cv = c_is_scalar ? c_scalar : c_ptr[i];
         double a = 0.0, m = 0.0, q2 = 0.0, r1m = 0.0, r2m = 0.0, m3 = 0.0;
@@ -10879,7 +10994,9 @@ int quickmaffs_nb_huber_moments_f64(
 #if QUICKMAFFS_HAS_RUNTIME_ISA
     const bool finite_pos_c = std::isfinite(c_huber) && c_huber > 0.0;
     const size_t n_chunks = len / 8u;
+#ifdef _OPENMP
     #pragma omp parallel for schedule(static) if (len > 4096)
+#endif
     for (size_t ch = 0; ch < n_chunks; ++ch) {
         nb_huber_moments_chunk8_kernel(mu_ptr, phi_ptr, ch * 8u, c_huber, finite_pos_c, out_a, out_m, out_q2);
     }
@@ -11127,6 +11244,12 @@ static int fit_nb_layout(
     }
 
 
+    // Immutable default manifold table, initialised once even for ragged batches.
+    if (use_lut && (!shared_disp || (!shared_huber && c_huber == C_DISP))) {
+        static const HuberMomentLut standard(C_DISP, true, eff_threads);
+        if (!shared_disp) shared_disp = &standard;
+        if (!shared_huber && c_huber == C_DISP) shared_huber = &standard;
+    }
     std::optional<HuberMomentLut> local_huber, local_disp;
     const auto& lut_huber = shared_huber ? *shared_huber :
         local_huber.emplace(c_huber, use_lut && finite_c, eff_threads);
@@ -11221,7 +11344,9 @@ static int fit_nb_layout(
                 if (cm.size() > 64) { cl_size_ok = false; break; }
             }
         }
-        if (cl_size_ok) {
+        if (cl_size_ok &&
+            n <= static_cast<size_t>(std::numeric_limits<int>::max()) &&
+            f <= static_cast<size_t>(std::numeric_limits<int>::max())) {
             SchurFeDesign schur;
             if (SchurFeDesign::detect_and_build(x_ptr, static_cast<int>(n), static_cast<int>(f), schur)) {
                 return fit_nb_layout_schur(
@@ -11589,12 +11714,16 @@ static int fit_nb_layout(
 
     // PASS 1: Detect degenerate genes (nnz < 2) + OLS init + 3-step Huberized NB(phi=0.2) IRLS warm-start
     // + initial group dispersions
+#ifdef _OPENMP
     #pragma omp parallel num_threads(eff_threads)
+#endif
     {
         std::vector<double> mu_buf(n), rhs(f), grad(f), hess(f * f), l(f * f), y_tmp(f), delta(f);
         std::vector<double> y_perm(use_buckets ? n : 0);
         PhiScratch psc;
+#ifdef _OPENMP
         #pragma omp for schedule(static)
+#endif
         for (size_t g = 0; g < g_count; ++g) {
             if (context && !context->owns(g)) {
                 valid_gene[g] = 0;
@@ -11799,7 +11928,9 @@ static int fit_nb_layout(
         std::vector<double> sw_hw(n);
         for (size_t i = 0; i < n; ++i) sw_hw[i] = sample_w[i] * hw_eff[i];
 
+#ifdef _OPENMP
         #pragma omp parallel num_threads(eff_threads)
+#endif
         {
             std::vector<double> grad(f), hess(f * f), l(f * f), y_tmp(f), delta(f), inv_phi_g(k_count);
             std::vector<double> y_perm(use_buckets ? n : 0);
@@ -11811,7 +11942,9 @@ static int fit_nb_layout(
             std::vector<double> gsc_pad(use_dsyrk_nb ? n_pad : (use_dsyrk_bk ? nb_pad : 0), 0.0);
             std::vector<double> bw_pad(use_dsyrk_nb ? n_pad : (use_dsyrk_bk ? nb_pad : 0), 0.0);
             [[maybe_unused]] const int irls_chunk = (f > 16) ? 4 : 32;
+#ifdef _OPENMP
             #pragma omp for schedule(dynamic, irls_chunk)
+#endif
             for (size_t g = 0; g < g_count; ++g) {
                 if (converged[g]) continue;
                 const double* y_raw = counts_ptr + g * n;
@@ -11987,7 +12120,9 @@ static int fit_nb_layout(
         std::vector<double> phi_prev = phi_group;
         std::vector<double> sw_hw_ref(n);
         for (size_t i = 0; i < n; ++i) sw_hw_ref[i] = sample_w[i] * hw_eff[i];
+#ifdef _OPENMP
         #pragma omp parallel num_threads(eff_threads)
+#endif
         {
             std::vector<double> mu_buf(n), bw_buf(n_pad, 0.0), hat_h_buf(n), inv_phi_g(k_count);
             std::vector<double> y_perm(use_buckets ? n : 0);
@@ -12000,7 +12135,9 @@ static int fit_nb_layout(
             std::vector<double> qf_ref_buf(f > 16 ? (use_buckets ? n_buckets : n) : 0);
             PhiScratch psc;
             [[maybe_unused]] const int ref_chunk = (f > 16) ? 4 : 32;
+#ifdef _OPENMP
             #pragma omp for schedule(dynamic, ref_chunk)
+#endif
             for (size_t g = 0; g < g_count; ++g) {
                 if (context && context->cached()) continue;
                 if (!valid_gene[g]) continue;
@@ -12231,7 +12368,9 @@ static int fit_nb_layout(
     const size_t z_cols = has_clusters ? p_clusters : n;
     if (out_z_scores) std::fill_n(out_z_scores, g_count * z_cols, 0.0);
 
+#ifdef _OPENMP
     #pragma omp parallel num_threads(eff_threads)
+#endif
     {
         std::vector<double> u_sc(n), bw(n_pad, 0.0), mw(n), mu_buf(n_pad, 0.0), r1m_buf(n), psi_buf(n), r_raw_buf(n), xv_buf(n), u_joint(n), psi_phi_buf(n), h_raw_buf(n);
         std::vector<double> qf_p4_buf(f > 16 ? std::max(n, n_buckets) : 0);
@@ -12270,7 +12409,9 @@ static int fit_nb_layout(
         alignas(64) double sl_q2_ph[HuberMomentLut::NU];
         alignas(64) double sl_q2_pl[HuberMomentLut::NU];
 
+#ifdef _OPENMP
         #pragma omp for schedule(static)
+#endif
         for (size_t g = 0; g < g_count; ++g) {
             if (!valid_gene[g] || (context && context->cached())) continue;
             const double* y_raw = counts_ptr + g * n;
@@ -13930,11 +14071,15 @@ static int fit_nb_layout(
                 }
                 size_factor /= p_clusters-rank;
                 std::vector<double> w_gene(g_count, 0.0), b_gene(g_count, 0.0);
+#ifdef _OPENMP
                 #pragma omp parallel num_threads(eff_threads)
+#endif
                 {
                     std::vector<double> residual(n), means(p_clusters), coef(f), rhs(f);
                     std::vector<double> y_perm_rho(use_buckets ? n : 0);
+#ifdef _OPENMP
                     #pragma omp for schedule(static)
+#endif
                     for (size_t g = 0; g < g_count; ++g) {
                         if (!valid_conv[g] || is_separated[g] || (mixed && !context->owns(g))) continue;
                         const double* y_raw = counts_ptr + g * n;
@@ -14023,7 +14168,9 @@ static int fit_nb_layout(
             if (is_separated[g] && (!mixed || context->owns(g))) sep_targets.push_back(g);
         }
 
+#ifdef _OPENMP
         #pragma omp parallel num_threads(eff_threads)
+#endif
         {
             std::vector<double> b_f(f), rhs(f), grad(f), hess_f(f * f), hess_b(f * f);
             std::vector<double> l_f(f * f), b_fish(f * f), y_tmp(f), delta(f);
@@ -14258,7 +14405,9 @@ static int fit_nb_layout(
                 return firth_ok;
             };
 
+#ifdef _OPENMP
             #pragma omp for schedule(dynamic, 16)
+#endif
             for (size_t ti = 0; ti < sep_targets.size(); ++ti) {
                 const size_t g = sep_targets[ti];
                 const double* y_raw = counts_ptr + g * n;
@@ -14758,7 +14907,9 @@ int quickmaffs_eval_multicontrast_1d_f64(
         }
         const double max_df_uncl = std::max(1.0, static_cast<double>(n) - static_cast<double>(rank_x));
 
+#ifdef _OPENMP
         #pragma omp parallel num_threads(eff_threads)
+#endif
         {
             SchurFeWorkspace ws(schur, static_cast<int>(std::max<size_t>(k_count, 4)));
             std::vector<double> mu_buf(n), u_sc(n), bw(n), mw(n), r_raw_buf(n), psi_buf(n), r1m_buf(n);
@@ -14773,7 +14924,9 @@ int quickmaffs_eval_multicontrast_1d_f64(
             std::vector<size_t> active_groups, active_column(k_count, 0);
             std::vector<double> sys_mat, sys_rhs, sys_sol, sys_work, sys_wb;
 
+#ifdef _OPENMP
             #pragma omp for schedule(dynamic, 8)
+#endif
             for (size_t g = 0; g < g_count; ++g) {
                 if (gene_mask_ptr && !gene_mask_ptr[g]) continue;
                 const double* y_g = counts_ptr + g * n;
@@ -15099,13 +15252,24 @@ int quickmaffs_eval_multicontrast_1d_f64(
                     }
                     const double vsand = std::max(sum_z2, 1e-6 * mvar);
 
+                    const bool use_reg_a = (static_cast<size_t>(rk_h) == rs);
                     double tr_k = 0.0, diag_term = 0.0;
                     bool unit_obs = false;
                     if (omega > 1e-30) {
-                        schur.linear_predictor(r1s > 0 ? vp1.data() : nullptr, p2s > 0 ? vp2.data() : nullptr, nullptr, xv_p.data());
-                        const double inv_om = 1.0 / omega;
+                        const double* vx_p = use_reg_a ? xv_g.data() : xv_p.data();
+                        if (!use_reg_a) {
+                            schur.linear_predictor(r1s > 0 ? vp1.data() : nullptr, p2s > 0 ? vp2.data() : nullptr, nullptr, xv_p.data());
+                        }
+                        double om_use = omega;
+                        if (use_reg_a) {
+                            double om_r = 0.0;
+                            for (size_t j = 0; j < r1s; ++j) om_r += cq1_r[j] * vg1[j];
+                            for (size_t b = 0; b < p2s; ++b) om_r += cq2_r[b] * vg2[b];
+                            if (om_r > 1e-30) om_use = om_r;
+                        }
+                        const double inv_om = 1.0 / om_use;
                         for (size_t i = 0; i < n; ++i) {
-                            const double g2_i = bw[i] * (xv_p[i] * xv_p[i]) * inv_om;
+                            const double g2_i = bw[i] * (vx_p[i] * vx_p[i]) * inv_om;
                             const double hr = h_raw[i];
                             if ((hr >= CR2_UNIT_LEV_CUTOFF && g2_i > 1e-8) || (hr > 0.99 && g2_i > 0.5)) {
                                 unit_obs = true;
@@ -15158,7 +15322,9 @@ int quickmaffs_eval_multicontrast_1d_f64(
         : size_t(1);
     [[maybe_unused]] const int mc_chunk = (f > 16) ? 4 : 16;
 
+#ifdef _OPENMP
     #pragma omp parallel num_threads(eff_threads)
+#endif
     {
         std::vector<double> mu_buf(n_pad, 0.0), u_sc(n), bw(n_pad, 0.0), mw(n);
         std::vector<double> r_raw_buf(n), psi_buf(n), r1m_buf(n), h_raw(n), qf_buf(n);
@@ -15193,7 +15359,9 @@ int quickmaffs_eval_multicontrast_1d_f64(
         std::vector<double> b_p(has_clusters ? f : 0), b_t_vec(has_clusters ? f : 0);
         std::vector<double> lr_zp, lr_kp, lr_ew, lr_lam, lr_u, lr_diag, lr_vp_mat, lr_bg_t;
 
+#ifdef _OPENMP
         #pragma omp for schedule(dynamic, mc_chunk)
+#endif
         for (size_t g = 0; g < g_count; ++g) {
             if (gene_mask_ptr && !gene_mask_ptr[g]) continue;
             const double* y_g = counts_ptr + g * n;
@@ -15569,23 +15737,43 @@ int quickmaffs_eval_multicontrast_1d_f64(
                         }
                     }
 
+                    const bool use_reg_hc2 = (n_ident == f);
+                    const double* v_hc2 = use_reg_hc2 ? v_g.data() : v_pinv.data();
+                    const double* b_hc2 = use_reg_hc2 ? b_inv.data() : b_pinv.data();
+                    double om_hc2 = omega;
+                    if (use_reg_hc2) {
+                        double om_r = 0.0;
+                        for (size_t j = 0; j < f; ++j) om_r += c_r[j] * v_g[j];
+                        if (om_r > 1e-30) om_hc2 = om_r;
+                    }
                     double sum_z2 = 0.0, tr_k = 0.0, diag_term = 0.0;
                     bool unit_obs = false;
-                    const double inv_om = (omega > 1e-30) ? (1.0 / omega) : 0.0;
+                    const double inv_om = (om_hc2 > 1e-30) ? (1.0 / om_hc2) : 0.0;
                     std::fill(g_sum.begin(), g_sum.end(), 0.0);
                     for (size_t i = 0; i < n; ++i) {
                         const double zi = u_joint[i] * inv_denom[i];
                         sum_z2 += zi * zi;
                         const double* xi = x_ptr + i * f;
                         double xvp = 0.0;
-                        for (size_t j = 0; j < f; ++j) xvp += xi[j] * v_pinv[j];
+                        for (size_t j = 0; j < f; ++j) xvp += xi[j] * v_hc2[j];
                         const double g2_i = bw[i] * (xvp * xvp) * inv_om;
-                        const double hr = h_raw[i];
+                        double hr = h_raw[i], aisq = a_i_sq[i], omh = one_m_h[i];
+                        if (!use_reg_hc2) {
+                            double qfp = 0.0;
+                            for (size_t rr = 0; rr < f; ++rr) {
+                                const double xrr = xi[rr];
+                                const double* brow = b_pinv.data() + rr * f;
+                                double dot = 0.0;
+                                for (size_t cc = 0; cc < f; ++cc) dot += brow[cc] * xi[cc];
+                                qfp += xrr * dot;
+                            }
+                            hr = std::clamp(bw[i] * qfp, 0.0, 1.0);
+                            aisq = 1.0 / std::max(1.0 - hr, 1e-6);
+                            omh = std::max(1.0 - hr, 0.0);
+                        }
                         if ((hr >= CR2_UNIT_LEV_CUTOFF && g2_i > 1e-8) || (hr > 0.99 && g2_i > 0.5)) unit_obs = true;
                         double gw_i = 0.0;
                         if (g2_i > 1e-30) {
-                            const double aisq = a_i_sq[i];
-                            const double omh = one_m_h[i];
                             tr_k += aisq * omh * g2_i;
                             diag_term += (aisq * aisq) * (omh * omh - hr * hr) * (g2_i * g2_i);
                             gw_i = aisq * bw[i] * g2_i;
@@ -15603,7 +15791,7 @@ int quickmaffs_eval_multicontrast_1d_f64(
                         dsyrk_upper_colmajor(x_col.data(), gw_pad.data(), nullptr, n, n_pad, f, g_sum.data(), nullptr);
                     }
                     for (size_t rr = 0; rr < f; ++rr) for (size_t cc = 0; cc < rr; ++cc) g_sum[rr * f + cc] = g_sum[cc * f + rr];
-                    const double tr_bg2 = sym_tr_ab_sq_kernel(b_pinv.data(), g_sum.data(), f, bg_mat.data());
+                    const double tr_bg2 = sym_tr_ab_sq_kernel(b_hc2, g_sum.data(), f, bg_mat.data());
                     const double s_htz = std::max(diag_term + tr_bg2, 1e-30);
                     const double eta_raw = (tr_k > 1e-30) ? ((tr_k * tr_k) / s_htz) : 0.0;
                     const bool rep_r = ident_ok && wr_g && (eta_raw >= 1.0 - 1e-5) && (n_ident < n) && !unit_obs;
@@ -16058,11 +16246,15 @@ int quickmaffs_eval_v_prior_1d_f64(
         if (est) {
             const double* cq1_p = r1s > 0 ? c_q1.data() : nullptr;
             const double* cq2_p = p2s > 0 ? c_q2.data() : nullptr;
+#ifdef _OPENMP
             #pragma omp parallel num_threads(eff_threads)
+#endif
             {
                 SchurFeWorkspace ws(schur, 4);
                 std::vector<double> w_tr(n), sol1(r1s), sol2(p2s);
+#ifdef _OPENMP
                 #pragma omp for schedule(dynamic, 16)
+#endif
                 for (size_t g = 0; g < g_count; ++g) {
                     const double* mu_g = mu_ptr + g * n;
                     const double* tr_g = trend_ptr + (tr_2d ? g * n : 0);
@@ -16095,10 +16287,14 @@ int quickmaffs_eval_v_prior_1d_f64(
     const bool use_dsyrk = (f > 16 && !x_col.empty());
     [[maybe_unused]] const int chunk = (f > 16) ? 8 : 32;
 
+#ifdef _OPENMP
     #pragma omp parallel num_threads(eff_threads)
+#endif
     {
         std::vector<double> w_pad(n_pad, 0.0), gram(f * f), l(f * f), y_tmp(f), sol(f);
+#ifdef _OPENMP
         #pragma omp for schedule(dynamic, chunk)
+#endif
         for (size_t g = 0; g < g_count; ++g) {
             const double* mu_g = mu_ptr + g * n;
             const double* tr_g = trend_ptr + (tr_2d ? g * n : 0);
@@ -16188,11 +16384,15 @@ int quickmaffs_eval_sep_fisher_h_f64(
         const size_t r1s = static_cast<size_t>(schur.r1);
         const size_t p2s = static_cast<size_t>(schur.p2);
         const bool do_mvar_schur = (want_mvar && schur_mvar_ok);
+#ifdef _OPENMP
         #pragma omp parallel num_threads(eff_threads)
+#endif
         {
             SchurFeWorkspace ws(schur, 4);
             std::vector<double> v1(r1s), v2(p2s), xv(do_mvar_schur ? n : 0);
+#ifdef _OPENMP
             #pragma omp for schedule(dynamic, 8)
+#endif
             for (size_t g = 0; g < g_count; ++g) {
                 if (want_h) {
                     const double* wf_g = w_fish_ptr + g * n;
@@ -16233,7 +16433,9 @@ int quickmaffs_eval_sep_fisher_h_f64(
     const bool use_dsyrk = (f > 16 && !x_col.empty());
     [[maybe_unused]] const int chunk = (f > 16) ? 4 : 16;
 
+#ifdef _OPENMP
     #pragma omp parallel num_threads(eff_threads)
+#endif
     {
         std::vector<double> w_pad(n_pad, 0.0), gram(f * f);
         std::vector<double> eig_work(do_h_dense ? f * f : 0), eig_h(do_h_dense ? f : 0);
@@ -16241,7 +16443,9 @@ int quickmaffs_eval_sep_fisher_h_f64(
         std::vector<double> b_pinv(do_h_dense ? f * f : 0), qf_buf(do_h_dense ? n : 0);
         std::vector<double> l_mat(do_mvar_dense ? f * f : 0), y_tmp(do_mvar_dense ? f : 0), v_sol(do_mvar_dense ? f : 0);
 
+#ifdef _OPENMP
         #pragma omp for schedule(dynamic, chunk)
+#endif
         for (size_t g = 0; g < g_count; ++g) {
             if (do_h_dense) {
                 const double* wf_g = w_fish_ptr + g * n;
@@ -16388,13 +16592,17 @@ int quickmaffs_eval_sep_null_1d_f64(
         if (est && c_norm2_q > 1e-30) {
             const double* cq1_p = r1s > 0 ? c_q1.data() : nullptr;
             const double* cq2_p = p2s > 0 ? c_q2.data() : nullptr;
+#ifdef _OPENMP
             #pragma omp parallel num_threads(eff_threads)
+#endif
             {
                 SchurFeWorkspace ws(schur, 4);
                 std::vector<double> b1(r1s), b2(p2s), g1(r1s), g2(p2s), d1(r1s), d2(p2s), r1_v(r1s), r2_v(p2s);
                 std::vector<double> eta_buf(n), mu0(n), info(n), h_0(n), g_sc(n);
 
+#ifdef _OPENMP
                 #pragma omp for schedule(dynamic, 4)
+#endif
                 for (size_t g = 0; g < n_sep; ++g) {
                     const double* y_g = y_sep_ptr + g * n;
                     const double* off_g = o_sep_ptr + (off_2d ? g * n : 0);
@@ -16482,13 +16690,17 @@ int quickmaffs_eval_sep_null_1d_f64(
     const bool use_dsyrk = (f > 16 && !x_col.empty());
     [[maybe_unused]] const int chunk = (f > 16) ? 2 : 8;
 
+#ifdef _OPENMP
     #pragma omp parallel num_threads(eff_threads)
+#endif
     {
         std::vector<double> b_vec(f), grad(f), delta(f), bc(f), tmp_u(f), u_col_tmp(f);
         std::vector<double> hess(f * f), eig_work(f * f), eig_h(f), u_h(f * f), b_pinv(f * f);
         std::vector<double> mu0(n), info_pad(n_pad, 0.0), qf_buf(n), h_0(n);
 
+#ifdef _OPENMP
         #pragma omp for schedule(dynamic, chunk)
+#endif
         for (size_t g = 0; g < n_sep; ++g) {
             const double* y_g = y_sep_ptr + g * n;
             const double* off_g = o_sep_ptr + (off_2d ? g * n : 0);
@@ -17011,7 +17223,9 @@ int quickmaffs_hypergeom_sf_f64(
 
     [[maybe_unused]] const int eff_threads = resolve_omp_threads(n_threads);
 
+#ifdef _OPENMP
     #pragma omp parallel for schedule(static) num_threads(eff_threads) if (len >= 512)
+#endif
     for (size_t i = 0; i < len; ++i) {
         out_p[i] = hypergeom_sf_scalar(a[i], b[i], c[i], d[i]);
     }
@@ -17022,7 +17236,9 @@ int quickmaffs_norm_sf_f64(const double* z, size_t len, size_t n_threads, double
     if (len == 0) return 0;
     if (!z || !out_p) return -1;
     [[maybe_unused]] const int eff_threads = resolve_omp_threads(n_threads);
+#ifdef _OPENMP
     #pragma omp parallel for schedule(static) num_threads(eff_threads) if (len >= 4096)
+#endif
     for (size_t i = 0; i < len; ++i) {
         out_p[i] = norm_sf(z[i]);
     }
@@ -17033,7 +17249,9 @@ int quickmaffs_norm_isf_f64(const double* p, size_t len, size_t n_threads, doubl
     if (len == 0) return 0;
     if (!p || !out_z) return -1;
     [[maybe_unused]] const int eff_threads = resolve_omp_threads(n_threads);
+#ifdef _OPENMP
     #pragma omp parallel for schedule(static) num_threads(eff_threads) if (len >= 2048)
+#endif
     for (size_t i = 0; i < len; ++i) {
         out_z[i] = norm_isf(p[i]);
     }
@@ -17061,7 +17279,9 @@ int quickmaffs_scale_propagated_pvalues_f64(
     const double tau = std::max(0.0, lfc_threshold);
     const double qnan = std::numeric_limits<double>::quiet_NaN();
 
+#ifdef _OPENMP
     #pragma omp parallel for schedule(dynamic, 64) num_threads(eff_threads) if (len >= 256)
+#endif
     for (size_t i = 0; i < len; ++i) {
         const double lfc_i = lfc_log2[i];
         const double se_i = se_log2[i];
@@ -17124,7 +17344,9 @@ int quickmaffs_gamma_star_f64(
     const double threshold = deep ? log_crit : p_crit;
     const double qnan = std::numeric_limits<double>::quiet_NaN();
 
+#ifdef _OPENMP
     #pragma omp parallel for schedule(dynamic, 128) num_threads(eff_threads) if (len >= 512)
+#endif
     for (size_t i = 0; i < len; ++i) {
         const double lfc_i = lfc_log2[i];
         const double se_i = se_log2[i];
@@ -17365,7 +17587,9 @@ static int fit_tmt_cr2_impl(
     std::vector<uint8_t> plex_replicated(g_count, 1);
     if (out_log_s2) std::fill_n(out_log_s2, g_count, qnan);
 
+#ifdef _OPENMP
     #pragma omp parallel num_threads(eff_threads)
+#endif
     {
         std::vector<size_t> v_idx;
         v_idx.reserve(n);
@@ -17434,7 +17658,9 @@ static int fit_tmt_cr2_impl(
             return tr2;
         };
 
+#ifdef _OPENMP
         #pragma omp for schedule(static)
+#endif
         for (size_t g = 0; g < g_count; ++g) {
             const double* y_row = log2_abundance + g * n;
             v_idx.clear();
@@ -18172,7 +18398,9 @@ static int fit_tmt_cr2_impl(
     }
 
     // Step 5: Assemble final statistics
+#ifdef _OPENMP
     #pragma omp parallel for schedule(static) num_threads(eff_threads) if (g_count >= 1024)
+#endif
     for (size_t g = 0; g < g_count; ++g) {
         if (!out_valid_protein[g]) continue;
         const double lfc = out_lfc[g];
@@ -18388,10 +18616,14 @@ int quickmaffs_disp_q2_r2m_f64(
 
     [[maybe_unused]] int eff_threads = resolve_omp_threads(n_threads);
 
+#ifdef _OPENMP
     #pragma omp parallel num_threads(eff_threads) if (g_count * n >= 2048)
+#endif
     {
         std::vector<double> c_buf(n);
+#ifdef _OPENMP
         #pragma omp for schedule(static)
+#endif
         for (size_t g = 0; g < g_count; ++g) {
             const double* mu_row = mu_ptr + g * n;
             for (size_t i = 0; i < n; ++i) {
@@ -18442,7 +18674,9 @@ int quickmaffs_diff_disp_solve_f64(
     const double inv_n = 1.0 / static_cast<double>(n);
     const double qnan = std::numeric_limits<double>::quiet_NaN();
 
+#ifdef _OPENMP
     #pragma omp parallel num_threads(eff_threads) if (g_count >= 16)
+#endif
     {
         std::vector<double> muk(n), sf_diff(n), ck(n), q2_buf(n);
         std::vector<double> uniq_mu, uniq_c, uniq_q2;
@@ -18451,7 +18685,9 @@ int quickmaffs_diff_disp_solve_f64(
         uniq_c.reserve(n);
         uniq_q2.reserve(n);
 
+#ifdef _OPENMP
         #pragma omp for schedule(dynamic, 32)
+#endif
         for (size_t g = 0; g < g_count; ++g) {
             if (!eligible_ptr[g]) {
                 out_phi[g] = 0.1;
@@ -19323,11 +19559,15 @@ int quickmaffs_wild_cluster_boot_f64(
     std::vector<double> zs_all(g_count * p_clusters, 0.0);
     std::vector<double> zs2_all(is_rademacher ? 0 : (g_count * p_clusters), 0.0);
 
+#ifdef _OPENMP
     #pragma omp parallel num_threads(eff_threads) if (g_count >= 512)
+#endif
     {
         std::vector<double> partials;
         partials.reserve(32);
+#ifdef _OPENMP
         #pragma omp for schedule(static)
+#endif
         for (size_t g = 0; g < g_count; ++g) {
             const double* z_row = cluster_scores + g * p_clusters;
             double max_abs = 0.0;
@@ -19438,7 +19678,9 @@ int quickmaffs_wild_cluster_boot_f64(
             }
         }
 
+#ifdef _OPENMP
         #pragma omp parallel for schedule(static) num_threads(eff_threads) if (g_count >= 64)
+#endif
         for (size_t g = 0; g < g_count; ++g) {
             if (gene_status[g] != 0) continue;
             const double* zs_g = zs_all.data() + g * p_clusters;
@@ -20668,18 +20910,26 @@ inline int ql_profile_core_impl(
     e_last[f - 1] = 1.0;
 
     int alloc_err = 0;
+#ifdef _OPENMP
     #pragma omp parallel num_threads(eff_threads) if (eff_threads > 1)
+#endif
     {
         std::optional<QlProfileScratch> sc_opt;
         try {
             sc_opt.emplace(n, f);
         } catch (...) {
+#ifdef _OPENMP
             #pragma omp atomic write
+#endif
             alloc_err = 1;
         }
+#ifdef _OPENMP
         #pragma omp barrier
+#endif
 
+#ifdef _OPENMP
         #pragma omp for schedule(dynamic, 32)
+#endif
         for (size_t g = 0; g < g_count; ++g) {
             if (alloc_err) continue;
             QlProfileScratch& sc = *sc_opt;
@@ -21411,7 +21661,9 @@ int quickmaffs_f_sf_f64(
             return -2;
         }
         double* dst = tmp.data();
+#ifdef _OPENMP
         #pragma omp parallel for schedule(static) num_threads(eff_threads) if (n >= 256 && eff_threads > 1)
+#endif
         for (int64_t i = 0; i < n; ++i) {
             dst[i] = f_sf_exact_scalar(f_stat[i], df1[i], df2[i]);
         }
@@ -21419,7 +21671,9 @@ int quickmaffs_f_sf_f64(
         return 0;
     }
 
+#ifdef _OPENMP
     #pragma omp parallel for schedule(static) num_threads(eff_threads) if (n >= 256 && eff_threads > 1)
+#endif
     for (int64_t i = 0; i < n; ++i) {
         out_p[i] = f_sf_exact_scalar(f_stat[i], df1[i], df2[i]);
     }
@@ -22003,10 +22257,14 @@ int quickmaffs_precursor_huber_f64(
     [[maybe_unused]] const int eff_threads = resolve_omp_threads(n_threads);
 
     int err_flag = 0;
+#ifdef _OPENMP
     #pragma omp parallel num_threads(eff_threads) if (g_count >= 16 && eff_threads > 1)
+#endif
     {
         PrecursorScratch sc;
+#ifdef _OPENMP
         #pragma omp for schedule(dynamic, 32)
+#endif
         for (size_t g = 0; g < g_count; ++g) {
             double* mu_g = out_mu + g * n_runs;
             for (size_t j = 0; j < n_runs; ++j) mu_g[j] = qnan;
@@ -22028,7 +22286,9 @@ int quickmaffs_precursor_huber_f64(
             try {
                 size_t kn_tot = 0;
                 if (prec_mul_overflow(k_tot, n_runs, kn_tot)) {
+#ifdef _OPENMP
                     #pragma omp atomic write
+#endif
                     err_flag = -2;
                     continue;
                 }
@@ -22466,7 +22726,9 @@ int quickmaffs_precursor_huber_f64(
                     }
                 }
             } catch (...) {
+#ifdef _OPENMP
                 #pragma omp atomic write
+#endif
                 err_flag = -2;
             }
         }
@@ -22607,7 +22869,9 @@ int quickmaffs_precursor_lmm_tobit_f64(
     [[maybe_unused]] const int eff_threads = resolve_omp_threads(n_threads);
 
     int err_flag = 0;
+#ifdef _OPENMP
     #pragma omp parallel num_threads(eff_threads) if (g_count >= 16 && eff_threads > 1)
+#endif
     {
         PrecursorScratch sc;
         // LMM-specific thread-local scratch buffers
@@ -22641,7 +22905,9 @@ int quickmaffs_precursor_lmm_tobit_f64(
         std::vector<double> mu_blup_c;
         std::vector<double> m_q;
 
+#ifdef _OPENMP
         #pragma omp for schedule(dynamic, 32)
+#endif
         for (size_t g = 0; g < g_count; ++g) {
             double* mu_g = out_mu + g * n_runs;
             double* blup_g = out_mu_blup + g * n_runs;
@@ -22674,7 +22940,9 @@ int quickmaffs_precursor_lmm_tobit_f64(
             try {
                 size_t kn_tot = 0;
                 if (prec_mul_overflow(k_tot, n_runs, kn_tot)) {
+#ifdef _OPENMP
                     #pragma omp atomic write
+#endif
                     err_flag = -2;
                     continue;
                 }
@@ -23792,7 +24060,9 @@ int quickmaffs_precursor_lmm_tobit_f64(
                     }
                 }
             } catch (...) {
+#ifdef _OPENMP
                 #pragma omp atomic write
+#endif
                 err_flag = -2;
             }
         }
@@ -24134,10 +24404,14 @@ int quickmaffs_tobit_em_1d_batch_f64(
     [[maybe_unused]] const int eff_threads = resolve_omp_threads(n_threads);
 
     int err_flag = 0;
+#ifdef _OPENMP
     #pragma omp parallel num_threads(eff_threads) if (n_tasks >= 16 && eff_threads > 1)
+#endif
     {
         std::vector<double> cand_buf, ll_buf, seeds_buf, uniq_starts, lod_fin_buf;
+#ifdef _OPENMP
         #pragma omp for schedule(dynamic, 16)
+#endif
         for (size_t t = 0; t < n_tasks; ++t) {
             try {
                 const int64_t y0 = y_offsets[t];
@@ -24174,7 +24448,9 @@ int quickmaffs_tobit_em_1d_batch_f64(
                 out_mu[t] = mu_res;
                 out_ll[t] = ll_res;
             } catch (...) {
+#ifdef _OPENMP
                 #pragma omp atomic write
+#endif
                 err_flag = -2;
             }
         }
@@ -24589,11 +24865,13 @@ int quickmaffs_unbiased_sf_f64(
         // Cap Pass 1 threads so wide shallow inputs (e.g. 1 x 1,000,000) never over-allocate TLS.
         const int n_t1 = cap_threads(g_count, g_count * n, 64);
         std::vector<uint8_t> row_valid(g_count, 0);
-        std::vector<uint32_t> pos_cnt(g_count, 0);
+        std::vector<size_t> pos_cnt(g_count, 0);
         std::vector<double> peak(n, 0.0);
         std::vector<double> peak_tls(static_cast<size_t>(n_t1) * n, 0.0);
 
+#ifdef _OPENMP
         #pragma omp parallel num_threads(n_t1) if (n_t1 > 1)
+#endif
         {
 #ifdef _OPENMP
             const int tid = (n_t1 > 1) ? omp_get_thread_num() : 0;
@@ -24601,11 +24879,13 @@ int quickmaffs_unbiased_sf_f64(
             const int tid = 0;
 #endif
             double* pk_t = peak_tls.data() + static_cast<size_t>(tid) * n;
+#ifdef _OPENMP
             #pragma omp for schedule(static)
+#endif
             for (size_t g = 0; g < g_count; ++g) {
                 const double* y = counts_ptr + g * n;
                 bool ok = true;
-                uint32_t pc = 0;
+                size_t pc = 0;
                 for (size_t j = 0; j < n; ++j) {
                     const double v = y[j];
                     if (!std::isfinite(v) || v < 0.0) { ok = false; break; }
@@ -24664,7 +24944,9 @@ int quickmaffs_unbiased_sf_f64(
         [[maybe_unused]] const int n_t2 = (n_blocks > 1) ? static_cast<int>(std::min<size_t>(static_cast<size_t>(eff_threads), n_blocks)) : 1;
         std::vector<double> block_totals(n_blocks * n, 0.0);
 
+#ifdef _OPENMP
         #pragma omp parallel for schedule(static) num_threads(n_t2) if (n_t2 > 1)
+#endif
         for (size_t b = 0; b < n_blocks; ++b) {
             const size_t r0 = (b * gv) / n_blocks;
             const size_t r1 = ((b + 1) * gv) / n_blocks;
@@ -24690,7 +24972,9 @@ int quickmaffs_unbiased_sf_f64(
         std::vector<double> mean_p(gv, 0.0);
         [[maybe_unused]] const int n_t3 = cap_threads(gv, gv * n, 16);
         const double n_dbl = static_cast<double>(n);
+#ifdef _OPENMP
         #pragma omp parallel for schedule(static) num_threads(n_t3) if (n_t3 > 1)
+#endif
         for (size_t r = 0; r < gv; ++r) {
             const double* y = counts_ptr + valid_rows[r] * n;
             const double s = unbiased_sf_row_dot(y, denom_peak.data(), denom_total.data(), n);
@@ -24752,7 +25036,9 @@ int quickmaffs_unbiased_sf_f64(
             const int n_t4 = cap_threads(nk, nk * n, 16);
             std::vector<double> row_buf_all(static_cast<size_t>(n_t4) * n);
 
+#ifdef _OPENMP
             #pragma omp parallel num_threads(n_t4) if (n_t4 > 1)
+#endif
             {
 #ifdef _OPENMP
                 const int tid = (n_t4 > 1) ? omp_get_thread_num() : 0;
@@ -24760,7 +25046,9 @@ int quickmaffs_unbiased_sf_f64(
                 const int tid = 0;
 #endif
                 double* row_buf = row_buf_all.data() + static_cast<size_t>(tid) * n;
+#ifdef _OPENMP
                 #pragma omp for schedule(static)
+#endif
                 for (size_t k = 0; k < nk; ++k) {
                     if (n <= 1) { iqr_keep[k] = 0.0; continue; }
                     const double* y = counts_ptr + valid_rows[keep_r[k]] * n;
@@ -24822,7 +25110,9 @@ int quickmaffs_unbiased_sf_f64(
             const int n_t5 = (n_tiles >= 2) ? cap_threads(n_tiles, nk * n, 1) : 1;
             std::vector<double> tile_all(static_cast<size_t>(n_t5) * TILE_C * nk);
 
+#ifdef _OPENMP
             #pragma omp parallel num_threads(n_t5) if (n_t5 > 1)
+#endif
             {
 #ifdef _OPENMP
                 const int tid = (n_t5 > 1) ? omp_get_thread_num() : 0;
@@ -24830,7 +25120,9 @@ int quickmaffs_unbiased_sf_f64(
                 const int tid = 0;
 #endif
                 double* tile = tile_all.data() + static_cast<size_t>(tid) * TILE_C * nk;
+#ifdef _OPENMP
                 #pragma omp for schedule(static)
+#endif
                 for (size_t tile_idx = 0; tile_idx < n_tiles; ++tile_idx) {
                     const size_t j0 = tile_idx * TILE_C;
                     const size_t w = std::min(TILE_C, n - j0);
@@ -24959,7 +25251,9 @@ int quickmaffs_molania_audit_f64(
         std::vector<double> peak_blocks(n_blocks * n, 0.0);
         const double n_dbl = static_cast<double>(n);
 
+#ifdef _OPENMP
         #pragma omp parallel for schedule(static) num_threads(n_t1) if (n_t1 > 1)
+#endif
         for (size_t b = 0; b < n_blocks; ++b) {
             const size_t g0 = (b * g_count) / n_blocks;
             const size_t g1 = ((b + 1) * g_count) / n_blocks;
@@ -25085,7 +25379,9 @@ int quickmaffs_molania_audit_f64(
         std::vector<double> log_y_all(static_cast<size_t>(n_t2) * n);
         std::vector<double> log_norm_all(static_cast<size_t>(n_t2) * n);
 
+#ifdef _OPENMP
         #pragma omp parallel num_threads(n_t2) if (n_t2 > 1)
+#endif
         {
 #ifdef _OPENMP
             const int tid = (n_t2 > 1) ? omp_get_thread_num() : 0;
@@ -25094,7 +25390,9 @@ int quickmaffs_molania_audit_f64(
 #endif
             double* log_y_buf = log_y_all.data() + static_cast<size_t>(tid) * n;
             double* log_norm_buf = log_norm_all.data() + static_cast<size_t>(tid) * n;
+#ifdef _OPENMP
             #pragma omp for schedule(static)
+#endif
             for (size_t e = 0; e < n_expr; ++e) {
                 const size_t g = expr_rows[e];
                 const double* y = counts_ptr + g * n;
@@ -25135,7 +25433,9 @@ int quickmaffs_molania_audit_f64(
         std::vector<double> tile_all(static_cast<size_t>(n_t3) * TILE_C * n_expr);
 
         auto run_rle_pass = [&](bool fast_mode) {
+#ifdef _OPENMP
             #pragma omp parallel num_threads(n_t3) if (n_t3 > 1)
+#endif
             {
 #ifdef _OPENMP
                 const int tid = (n_t3 > 1) ? omp_get_thread_num() : 0;
@@ -25143,7 +25443,9 @@ int quickmaffs_molania_audit_f64(
                 const int tid = 0;
 #endif
                 double* tile = tile_all.data() + static_cast<size_t>(tid) * TILE_C * n_expr;
+#ifdef _OPENMP
                 #pragma omp for schedule(static)
+#endif
                 for (size_t tile_idx = 0; tile_idx < n_tiles; ++tile_idx) {
                     const size_t j0 = tile_idx * TILE_C;
                     const size_t w = std::min(TILE_C, n - j0);
@@ -25192,7 +25494,9 @@ int quickmaffs_molania_audit_f64(
                 }
             }
             if (has_near_tie) {
+#ifdef _OPENMP
                 #pragma omp parallel num_threads(n_t2) if (n_t2 > 1)
+#endif
                 {
 #ifdef _OPENMP
                     const int tid = (n_t2 > 1) ? omp_get_thread_num() : 0;
@@ -25200,7 +25504,9 @@ int quickmaffs_molania_audit_f64(
                     const int tid = 0;
 #endif
                     double* log_norm_buf = log_norm_all.data() + static_cast<size_t>(tid) * n;
+#ifdef _OPENMP
                     #pragma omp for schedule(static)
+#endif
                     for (size_t e = 0; e < n_expr; ++e) {
                         const double* y = counts_ptr + expr_rows[e] * n;
                         for (size_t j = 0; j < n; ++j) {
@@ -25435,7 +25741,9 @@ int quickmaffs_cauchy_shrink_f64(
             : 1;
 
         // Parallel per-gene turning-point-bracketed exact cubic MAP + Laplace SD + lfsr / lfsosr
+#ifdef _OPENMP
         #pragma omp parallel for schedule(static) num_threads(n_tc) if (n_tc > 1)
+#endif
         for (size_t i = 0; i < len; ++i) {
             if (!valid[i]) {
                 out_lfc_shrunk[i] = qnan;
@@ -25602,3 +25910,67 @@ int quickmaffs_cauchy_shrink_f64(
 }
 
 }  // extern "C"
+
+
+// Each atom owns its entire gene panel (sample weights and EB are panel-wide).
+// Parallelise across ragged atoms, with a serial inner GLM and shared moment tables.
+struct ManifoldAtom {
+    size_t g, n, p, arms;
+    const double *counts, *design, *offset, *contrast;
+    const int32_t* groups;
+    double *beta, *stats, *phi;
+    uint8_t* testable;
+};
+
+extern "C" int quickmaffs_manifold_nb_batch(
+    const ManifoldAtom* atoms, int count, double huber, int weights, int threads
+) {
+    if (!atoms || count < 1 || !(huber > 0) || threads < 0) return -1;
+    const int nt = std::min(count, resolve_omp_threads(threads));
+    int failed = 0;
+    try {
+        std::optional<HuberMomentLut> custom;
+        if (huber != 2.5) custom.emplace(huber, std::isfinite(huber), nt);
+#ifdef _OPENMP
+        #pragma omp parallel for schedule(dynamic,1) num_threads(nt) reduction(|:failed)
+#endif
+        for (int i = 0; i < count; ++i) {
+            const auto& a = atoms[i];
+            const size_t g = a.g;
+            double* s = a.stats;
+            if (!g || !s || !a.phi || !a.testable) {
+                failed = 1;
+                continue;
+            }
+            try {
+                const int rc = fit_nb_layout(
+                    a.counts, a.design, a.offset, 0, a.contrast, a.groups, nullptr,
+                    g, a.n, a.p, huber, weights, 50, 1e-6, 30., 1, 1,
+                    a.beta, s, s+g, s+2*g, s+3*g, s+4*g, s+5*g,
+                    a.phi, a.arms, nullptr, nullptr, nullptr, a.testable,
+                    nullptr, custom ? &*custom : nullptr);
+                failed |= (rc != 0);
+            } catch (...) { failed = 1; }
+        }
+    } catch (...) { return -2; }
+    return -failed;
+}
+
+extern "C" int quickmaffs_betainc_f64(
+    int64_t n, const double* a, const double* b, const double* x, double* out, int threads
+) {
+    if (n < 0 || threads < 0 || !a || !b || !x || !out) return -1;
+    [[maybe_unused]] const int nt = resolve_omp_threads(threads);
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) num_threads(nt) if(n > 1024)
+#endif
+    for (int64_t i = 0; i < n; ++i) {
+        const double u = a[i], v = b[i], z = x[i];
+        if (!(u > 0 && v > 0 && z >= 0 && z <= 1) || (std::isinf(u) && std::isinf(v)))
+            out[i] = std::numeric_limits<double>::quiet_NaN();
+        else if (z == 0 || z == 1) out[i] = z;
+        else if (std::isinf(u) || std::isinf(v)) out[i] = std::isinf(u) ? 0. : 1.;
+        else out[i] = f_betainc_zw(u, v, z, 1. - z);
+    }
+    return 0;
+}

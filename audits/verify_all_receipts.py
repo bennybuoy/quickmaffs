@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""One-command human verification harness for QuickMAFFS v1.0.0 (14/14 checks, strict zero-SciPy).
+"""One-command human verification harness for QuickMAFFS v1.1.0 (18/18 checks, strict zero-SciPy).
 
 Executes:
-  1. Native C++20 OpenMP build check (`make -C native all`, or wheel-bundled `_native`
-     verification under `--skip-build`, verifying all 7 shared libraries: core, sparse,
-     splicing, linalg, exact, survival, manifold).
-  2. All 12 standalone Method Receipt parity verifiers (`verify_receipt_01..12_*.py`)
+  1. Native C99/C++20 OpenMP build & symbol-load check (`make -C native all`, or
+     wheel-bundled `_native` verification under `--skip-build`, verifying all 16
+     shared libraries and required C-ABI symbols).
+  2. All 16 standalone Method Receipt parity verifiers (`verify_receipt_01..16_*.py`)
      in strict `scipy`-blocked subprocesses (`sys.modules["scipy"] = None`,
      `-W error::RuntimeWarning`, `PYTHONPATH` unset, executed outside the repo root).
-  3. Core 18-gate mathematical suite (`python -m quickmaffs verify`) under strict
+  3. Core 21-gate mathematical suite (`python -m quickmaffs verify`) under strict
      `sys.modules["scipy"] = None` with dual content+run SHA-256 seal validation.
 
 Pass ``--require-r`` or set ``QUICKMAFFS_REQUIRE_R=1`` to fail closed unless live
@@ -50,15 +50,12 @@ def _ensure_import_path() -> None:
 
 _ensure_import_path()
 
-NATIVE_LIBS: tuple[str, ...] = (
-    f"libquickmaffs_core{_NATIVE_EXT}",
-    f"libquickmaffs_sparse{_NATIVE_EXT}",
-    f"libquickmaffs_splicing{_NATIVE_EXT}",
-    f"libquickmaffs_linalg{_NATIVE_EXT}",
-    f"libquickmaffs_exact{_NATIVE_EXT}",
-    f"libquickmaffs_survival{_NATIVE_EXT}",
-    f"libquickmaffs_manifold{_NATIVE_EXT}",
+from quickmaffs._native_loader import (
+    NATIVE_LIBRARY_ENV_VARS,
+    NATIVE_LIBRARY_SPECS,
 )
+
+NATIVE_LIBS: tuple[str, ...] = tuple(f"{name}{_NATIVE_EXT}" for name, _, _ in NATIVE_LIBRARY_SPECS)
 
 RECEIPT_SCRIPTS: tuple[tuple[str, str], ...] = (
     ("receipt_01_exact", "audits/verify_receipt_01_exact.py"),
@@ -73,17 +70,24 @@ RECEIPT_SCRIPTS: tuple[tuple[str, str], ...] = (
     ("receipt_10_multiome_v5", "audits/verify_receipt_10_multiome_v5.py"),
     ("receipt_11_finegray_v5", "audits/verify_receipt_11_finegray_v5.py"),
     ("receipt_12_streaming_v5", "audits/verify_receipt_12_streaming_v5.py"),
+    ("receipt_13_manifold_v11", "audits/verify_receipt_13_manifold_v11.py"),
+    ("receipt_14_orthomulti_v11", "audits/verify_receipt_14_orthomulti_v11.py"),
+    ("receipt_15_confounding_v11", "audits/verify_receipt_15_confounding_v11.py"),
+    ("receipt_16_overlap_v11", "audits/verify_receipt_16_overlap_v11.py"),
 )
+
+_R_REQUIRED_RECEIPT_MARKERS: dict[str, str] = {
+    "receipt_10_multiome_v5": "ALL_RECEIPT_10_MULTIOME_V5_VERIFIED (r_verified=True)",
+    "receipt_13_manifold_v11": "ALL_RECEIPT_13_MANIFOLD_V11_VERIFIED (r_verified=True)",
+    "receipt_14_orthomulti_v11": "ALL_RECEIPT_14_ORTHOMULTI_V11_VERIFIED (r_verified=True)",
+    "receipt_15_confounding_v11": "ALL_RECEIPT_15_CONFOUNDING_V11_VERIFIED (r_verified=True)",
+    "receipt_16_overlap_v11": "ALL_RECEIPT_16_OVERLAP_V11_VERIFIED (r_verified=True)",
+}
 
 _STRIP_ENV_KEYS: tuple[str, ...] = (
     "PYTHONOPTIMIZE",
     "QUICKMAFFS_NATIVE_DIR",
-    "QUICKMAFFS_CORE_SO",
-    "QUICKMAFFS_SPARSE_SO",
-    "QUICKMAFFS_SPLICING_SO",
-    "QUICKMAFFS_LINALG_SO",
-    "QUICKMAFFS_EXACT_SO",
-    "QUICKMAFFS_SURVIVAL_SO",
+    *NATIVE_LIBRARY_ENV_VARS.values(),
 )
 
 
@@ -111,7 +115,7 @@ def _is_require_r_env() -> bool:
 
 
 def check_native_build(*, rebuild: bool = False, skip_build: bool = False) -> dict[str, Any]:
-    """Check `make -C native all` (or bundled wheel libs under `--skip-build`) for all 6 .so artifacts."""
+    """Check `make -C native all` (or bundled wheel libs under `--skip-build`) for all 16 native libraries."""
     t0 = time.perf_counter()
     native_dir = REPO_ROOT / "native"
     cmd_results: list[dict[str, Any]] = []
@@ -155,11 +159,14 @@ def check_native_build(*, rebuild: bool = False, skip_build: bool = False) -> di
                 error_detail = f"make -C native {tgt} exited with code {proc.returncode}"
                 break
 
+    import ctypes
     from quickmaffs._native_loader import find_native_library
 
     libs_info: dict[str, dict[str, Any]] = {}
     missing_libs: list[str] = []
-    for lib_name in NATIVE_LIBS:
+    broken_libs: list[str] = []
+    for base_name, _, req_symbols in NATIVE_LIBRARY_SPECS:
+        lib_name = f"{base_name}{_NATIVE_EXT}"
         lib_path: Path | None = native_dir / lib_name
         if not (lib_path.is_file() and lib_path.stat().st_size > 0):
             if skip_build:
@@ -168,33 +175,61 @@ def check_native_build(*, rebuild: bool = False, skip_build: bool = False) -> di
             else:
                 lib_path = None
         if lib_path is not None:
+            loaded = False
+            missing_syms: list[str] = []
+            load_err: str | None = None
+            try:
+                cdll = ctypes.CDLL(str(lib_path))
+                loaded = True
+                missing_syms = [s for s in req_symbols if not hasattr(cdll, s)]
+                if missing_syms:
+                    load_err = f"missing symbols: {', '.join(missing_syms)}"
+                    broken_libs.append(f"{lib_name} ({load_err})")
+            except OSError as exc:
+                load_err = str(exc)
+                broken_libs.append(f"{lib_name} ({load_err})")
             libs_info[lib_name] = {
                 "present": True,
+                "loaded": loaded,
+                "symbols_ok": loaded and not missing_syms,
+                "error": load_err,
                 "path": str(lib_path),
                 "size_bytes": int(lib_path.stat().st_size),
                 "sha256_12": _sha256_prefix(lib_path),
             }
         else:
-            libs_info[lib_name] = {"present": False, "path": None, "size_bytes": 0, "sha256_12": None}
+            libs_info[lib_name] = {
+                "present": False,
+                "loaded": False,
+                "symbols_ok": False,
+                "error": "binary file not found",
+                "path": None,
+                "size_bytes": 0,
+                "sha256_12": None,
+            }
             missing_libs.append(lib_name)
 
     if missing_libs:
         build_ok = False
         error_detail = (error_detail + "; " if error_detail else "") + f"missing libs: {', '.join(missing_libs)}"
+    if broken_libs:
+        build_ok = False
+        error_detail = (error_detail + "; " if error_detail else "") + f"unloadable/symbol errors: {', '.join(broken_libs)}"
 
+    n_ok = sum(1 for info in libs_info.values() if info["present"] and info["loaded"] and info["symbols_ok"])
     elapsed = round(time.perf_counter() - t0, 3)
     return {
-        "name": "native_build_6_libs",
+        "name": f"native_build_{len(NATIVE_LIBS)}_libs",
         "passed": build_ok,
         "elapsed_sec": elapsed,
         "skipped_build": bool(skip_build),
         "rebuilt": bool(rebuild),
-        "libs_present": len(NATIVE_LIBS) - len(missing_libs),
+        "libs_present": n_ok,
         "libs_total": len(NATIVE_LIBS),
         "libraries": libs_info,
         "commands": cmd_results,
         "detail": (
-            f"{len(NATIVE_LIBS) - len(missing_libs)}/{len(NATIVE_LIBS)} .so clean"
+            f"{n_ok}/{len(NATIVE_LIBS)} native libs loaded & symbols verified"
             if build_ok
             else error_detail
         ),
@@ -219,6 +254,8 @@ def run_receipt_script_v5(name: str, rel_path: str, *, require_r: bool = False) 
         }
 
     env = _clean_child_env(pythonpath=None)
+    env.setdefault("OMP_NUM_THREADS", "2")
+    env.setdefault("OPENBLAS_NUM_THREADS", "1")
     if require_r:
         env["QUICKMAFFS_REQUIRE_R"] = "1"
     launcher = (
@@ -235,7 +272,7 @@ def run_receipt_script_v5(name: str, rel_path: str, *, require_r: bool = False) 
                 capture_output=True,
                 text=True,
                 check=False,
-                timeout=300,
+                timeout=480,
             )
     except (subprocess.TimeoutExpired, OSError) as exc:
         return {
@@ -255,18 +292,16 @@ def run_receipt_script_v5(name: str, rel_path: str, *, require_r: bool = False) 
     err_lines = [ln for ln in proc.stderr.strip().splitlines() if ln.strip()]
     passed = proc.returncode == 0
     r_verified: bool | None = None
-    if name == "receipt_10_multiome_v5":
-        r_verified = (
-            proc.returncode == 0
-            and "ALL_RECEIPT_10_MULTIOME_V5_VERIFIED (r_verified=True)" in proc.stdout
-        )
+    expected_marker = _R_REQUIRED_RECEIPT_MARKERS.get(name)
+    if expected_marker is not None:
+        r_verified = proc.returncode == 0 and expected_marker in proc.stdout
         if require_r and not r_verified:
             passed = False
 
     if passed:
         detail = out_lines[-1][:96] if out_lines else "PASS"
-    elif name == "receipt_10_multiome_v5" and require_r and proc.returncode == 0 and not r_verified:
-        detail = "QUICKMAFFS_REQUIRE_R=1 failed: receipt_10_multiome_v5 did not report r_verified=True"
+    elif expected_marker is not None and require_r and proc.returncode == 0 and not r_verified:
+        detail = f"QUICKMAFFS_REQUIRE_R=1 failed: {name} did not report r_verified=True"
     else:
         detail = (err_lines[-1] if err_lines else (out_lines[-1] if out_lines else f"exit {proc.returncode}"))[:120]
 
@@ -290,7 +325,7 @@ run_receipt_script = run_receipt_script_v5
 
 
 def run_quickmaffs_verify_zero_scipy(*, expected_version: str) -> dict[str, Any]:
-    """Run 18-gate `quickmaffs verify` under strict `sys.modules['scipy'] = None` and check dual seals."""
+    """Run 21-gate `quickmaffs verify` under strict `sys.modules['scipy'] = None` and check dual seals."""
     t0 = time.perf_counter()
     use_intree = _has_intree_native_libs() or importlib.util.find_spec("quickmaffs") is None
     env = _clean_child_env(pythonpath=str(REPO_ROOT) if use_intree else None)
@@ -313,7 +348,7 @@ def run_quickmaffs_verify_zero_scipy(*, expected_version: str) -> dict[str, Any]
                 capture_output=True,
                 text=True,
                 check=False,
-                timeout=300,
+                timeout=480,
             )
             payload: dict[str, Any] = {}
             if out_json.is_file():
@@ -323,7 +358,7 @@ def run_quickmaffs_verify_zero_scipy(*, expected_version: str) -> dict[str, Any]
                     payload = {}
     except (subprocess.TimeoutExpired, OSError) as exc:
         return {
-            "name": "quickmaffs_verify_18gates",
+            "name": "quickmaffs_verify_21gates",
             "passed": False,
             "returncode": -1,
             "elapsed_sec": round(time.perf_counter() - t0, 3),
@@ -357,7 +392,7 @@ def run_quickmaffs_verify_zero_scipy(*, expected_version: str) -> dict[str, Any]
     passed = (
         proc.returncode == 0
         and payload.get("status") == "PASS"
-        and gates_total >= 18
+        and gates_total >= 21
         and gates_passed == gates_total
         and ver == expected_version
         and seal_valid
@@ -369,7 +404,7 @@ def run_quickmaffs_verify_zero_scipy(*, expected_version: str) -> dict[str, Any]
         detail = f"FAIL ({gates_passed}/{gates_total} gates, v{ver}): {err_tail}"[:120]
 
     return {
-        "name": "quickmaffs_verify_18gates",
+        "name": "quickmaffs_verify_21gates",
         "passed": passed,
         "returncode": int(proc.returncode),
         "elapsed_sec": elapsed,
@@ -390,15 +425,26 @@ def run_all(
     skip_build: bool = False,
     require_r: bool | None = None,
 ) -> dict[str, Any]:
-    """Run all 14 QuickMAFFS verification checks (1 build + 12 receipts + 1 zero-SciPy verify)."""
+    """Run all 18 QuickMAFFS verification checks (1 build + 16 receipts + 1 zero-SciPy verify)."""
     import quickmaffs
 
     req_r = _is_require_r_env() if require_r is None else bool(require_r)
     t0 = time.perf_counter()
     native_res = check_native_build(rebuild=rebuild, skip_build=skip_build)
-    receipt_results = [
-        run_receipt_script_v5(name, rel, require_r=req_r) for name, rel in RECEIPT_SCRIPTS
-    ]
+    from concurrent.futures import ThreadPoolExecutor
+
+    max_workers = min(2, max(1, (os.cpu_count() or 2) // 2))
+    if max_workers > 1:
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            futs = [
+                pool.submit(run_receipt_script_v5, name, rel, require_r=req_r)
+                for name, rel in RECEIPT_SCRIPTS
+            ]
+            receipt_results = [f.result() for f in futs]
+    else:
+        receipt_results = [
+            run_receipt_script_v5(name, rel, require_r=req_r) for name, rel in RECEIPT_SCRIPTS
+        ]
     verify_res = run_quickmaffs_verify_zero_scipy(expected_version=str(quickmaffs.__version__))
 
     receipts_passed = sum(1 for r in receipt_results if r["passed"])
@@ -454,7 +500,7 @@ def format_table(summary: dict[str, Any]) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Run all QuickMAFFS native build (6 libs), zero-SciPy Method Receipts (01-12), and 18-gate checks."
+        description="Run all QuickMAFFS native checks (16 libs), zero-SciPy Method Receipts (01-16), and 21-gate verify."
     )
     parser.add_argument("--rebuild", action="store_true", help="Run `make -C native clean && make -C native all` first.")
     parser.add_argument("--skip-build", action="store_true", help="Skip `make -C native all` (still verifies .so files).")

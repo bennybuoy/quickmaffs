@@ -813,12 +813,15 @@ def _lowess_1d_trend(
     y: np.ndarray,
     frac: float = 0.35,
     n_grid: int = 64,
+    *,
+    weights: np.ndarray | None = None,
+    robust_iters: int = 1,
 ) -> np.ndarray:
-    """Pure-NumPy tricube-weighted local linear regression (LOWESS) with 1 bisquare robust pass.
+    """Pure-NumPy tricube-weighted local linear regression (LOWESS) with bisquare robust passes.
 
     Rescales finite predictors to ``[0, 1]`` for exact unit invariance, evaluates on a quantile
     grid with linear interpolation (zero SciPy), and safely handles ``n < 20``, ties, constant
-    ``x``, and non-finite entries.
+    ``x``, optional prior observation weights, and non-finite entries.
     """
     x_arr = np.asarray(x, dtype=np.float64).ravel()
     y_arr = np.asarray(y, dtype=np.float64).ravel()
@@ -827,6 +830,11 @@ def _lowess_1d_trend(
         return np.empty(0, dtype=np.float64)
 
     fin = np.isfinite(x_arr) & np.isfinite(y_arr)
+    w_prior: np.ndarray | None = None
+    if weights is not None:
+        w_arr = np.asarray(weights, dtype=np.float64).ravel()
+        fin = fin & np.isfinite(w_arr) & (w_arr > 0.0)
+        w_prior = w_arr
     n_fin = int(np.sum(fin))
     if n_fin == 0:
         return np.zeros(n_tot, dtype=np.float64)
@@ -839,6 +847,7 @@ def _lowess_1d_trend(
     order = np.argsort(xf, kind="mergesort")
     xs_raw = xf[order]
     ys = yf[order]
+    ws_prior = w_prior[fin][order] if w_prior is not None else np.ones(n_fin, dtype=np.float64)
     xs_span = float(xs_raw[-1] - xs_raw[0])
     if xs_span <= 0.0 or not math.isfinite(xs_span):
         return np.full(n_tot, med_y, dtype=np.float64)
@@ -854,18 +863,19 @@ def _lowess_1d_trend(
     g_pred = np.empty(grid.size, dtype=np.float64)
     rob_w = np.ones(n_fin, dtype=np.float64)
     fit_s = np.full(n_fin, med_y, dtype=np.float64)
+    n_passes = max(1, int(robust_iters) + 1)
 
-    for r_iter in range(2):
+    for r_iter in range(n_passes):
         for j, x0 in enumerate(grid):
             d = np.abs(xs - x0)
             h = float(np.partition(d, k - 1)[k - 1]) if k < n_fin else float(np.max(d))
             h = max(h, 1e-12)
             u = np.clip(d / h, 0.0, 1.0)
             tricube = (1.0 - u * u * u) ** 3
-            w = tricube * rob_w
+            w = tricube * ws_prior * rob_w
             sw = float(np.sum(w))
             if sw <= 1e-15:
-                w = tricube
+                w = tricube * ws_prior
                 sw = float(np.sum(w))
             if sw <= 1e-15:
                 g_pred[j] = med_y
@@ -881,7 +891,7 @@ def _lowess_1d_trend(
             else:
                 g_pred[j] = ybar
         fit_s = np.interp(xs, grid, g_pred)
-        if r_iter == 0:
+        if r_iter + 1 < n_passes:
             res = np.abs(ys - fit_s)
             mad = float(np.median(res))
             if mad > 1e-12:

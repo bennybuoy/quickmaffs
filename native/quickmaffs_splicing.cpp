@@ -1859,7 +1859,9 @@ std::vector<double> compute_sample_weights_bb_omp(
     std::vector<size_t> thread_cnt(static_cast<size_t>(n_th) * n, 0);
     std::vector<size_t> thread_info(static_cast<size_t>(n_th), 0);
 
+#ifdef _OPENMP
     #pragma omp parallel num_threads(n_th)
+#endif
     {
 #ifdef _OPENMP
         const int tid = omp_get_thread_num();
@@ -1870,7 +1872,9 @@ std::vector<double> compute_sample_weights_bb_omp(
         size_t* local_cnt = thread_cnt.data() + static_cast<size_t>(tid) * n;
         size_t local_info = 0;
 
+#ifdef _OPENMP
         #pragma omp for schedule(static)
+#endif
         for (size_t e = 0; e < e_count; ++e) {
             if (!valid_event[e]) continue;
             const double* k_e = k_inc + e * n;
@@ -1990,7 +1994,9 @@ int quickmaffs_bb_huber_moments_f64(
     double* out_q2
 ) {
     if (!n_ptr || !psi_ptr || !rho_ptr || !out_a || !out_m || !out_q2) return -1;
+#ifdef _OPENMP
     #pragma omp parallel for schedule(static) if (len > 2048)
+#endif
     for (size_t i = 0; i < len; ++i) {
         bb_huber_moments_scalar(n_ptr[i], psi_ptr[i], rho_ptr[i], c_huber, out_a[i], out_m[i], out_q2[i]);
     }
@@ -2009,7 +2015,9 @@ int quickmaffs_bb_huber_moments_ext_f64(
     double* out_m_bread
 ) {
     if (!n_ptr || !psi_ptr || !rho_ptr || !out_a || !out_m || !out_q2 || !out_m_bread) return -1;
+#ifdef _OPENMP
     #pragma omp parallel for schedule(static) if (len > 2048)
+#endif
     for (size_t i = 0; i < len; ++i) {
         double r1m, r2m, q2s;
         bb_huber_moments_ext_scalar(
@@ -2156,7 +2164,9 @@ int quickmaffs_fit_huber_bb_f64(
     std::vector<double> hat_mat(e_count * n, 0.0);
 
     // PASS 1: Covered-design identifiability, separation detection, empirical-logit + 3-step Quasi-BB warm-start, initial rho
+#ifdef _OPENMP
     #pragma omp parallel num_threads(eff_threads)
+#endif
     {
         std::vector<double> psi_buf(n), rhs(f), xtx_e(f * f), grad(f), hess(f * f);
         std::vector<double> l(f * f), y_tmp(f), sol(f), eig_work(f * f);
@@ -2167,7 +2177,9 @@ int quickmaffs_fit_huber_bb_f64(
         scratch_abs.reserve(n);
         q_cols.reserve(f);
 
+#ifdef _OPENMP
         #pragma omp for schedule(static)
+#endif
         for (size_t e = 0; e < e_count; ++e) {
             const double* k_e = k_inc + e * n;
             const double* n_e = n_tot + e * n;
@@ -2403,11 +2415,15 @@ int quickmaffs_fit_huber_bb_f64(
 
     // PASS 3: Fisher-consistent Huberized Logistic-BB IRLS (with exact BB bread sensitivity m_bread!)
     auto run_irls_phase = [&](size_t iter_start, size_t iter_end) {
+#ifdef _OPENMP
         #pragma omp parallel num_threads(eff_threads)
+#endif
         {
             std::vector<double> grad(f), hess(f * f), l(f * f), y_tmp(f), delta(f), x_ev_buf(n * f);
 
+#ifdef _OPENMP
             #pragma omp for schedule(dynamic, 16)
+#endif
             for (size_t e = 0; e < e_count; ++e) {
                 if (converged[e] || !valid_event[e]) continue;
                 const double* k_e = k_inc + e * n;
@@ -2533,13 +2549,17 @@ int quickmaffs_fit_huber_bb_f64(
 
     auto refresh_rho = [&](double damp) {
         std::vector<double> rho_prev = rho_group;
+#ifdef _OPENMP
         #pragma omp parallel num_threads(eff_threads)
+#endif
         {
             std::vector<double> psi_buf(n), scratch_z, scratch_abs;
             scratch_z.reserve(n);
             scratch_abs.reserve(n);
 
+#ifdef _OPENMP
             #pragma omp for schedule(static)
+#endif
             for (size_t e = 0; e < e_count; ++e) {
                 if (!valid_event[e]) continue;
                 const double* k_e = k_inc + e * n;
@@ -2621,7 +2641,9 @@ int quickmaffs_fit_huber_bb_f64(
     // PASS 4: Exact Bread, Full Model Sandwich, Full (F+K)x(F+K) Schur-Complement Stefanski-Boos & CR2/HC3 with Trace-Ratio df
     std::vector<double> var_sand(e_count, 0.0), model_var_raw(e_count, 1e-18), df_eff(e_count, 1.0);
 
+#ifdef _OPENMP
     #pragma omp parallel num_threads(eff_threads)
+#endif
     {
         std::vector<double> u_sc(n), bw(n), mw(n), sw_eff(n), psi_buf(n), r1m_buf(n), xv_buf(n), u_joint(n), psi_rho_buf(n);
         std::vector<double> hess(f * f), l(f * f), linv(f * f), b_inv(f * f), v_e(f), v_tilde(f), g_p(f);
@@ -2635,7 +2657,9 @@ int quickmaffs_fit_huber_bb_f64(
         std::vector<double> v_w(f), v_sb(f), bg_p(f), vt(f), vsb_t(f), bg_t(f), b_t(f), b_p(f);
         std::vector<double> cl_psi_k(k_count);
 
+#ifdef _OPENMP
         #pragma omp for schedule(static)
+#endif
         for (size_t e = 0; e < e_count; ++e) {
             if (!valid_event[e]) continue;
             const double* k_e = k_inc + e * n;
@@ -5370,7 +5394,9 @@ int quickmaffs_bb_ql_profile_f64(
     const size_t p_alloc = has_clusters ? p_clusters : 1;
     int err_flag = 0;
 
+#ifdef _OPENMP
     #pragma omp parallel num_threads(eff_threads) if (e_count >= 32 && eff_threads > 1)
+#endif
     {
         bool sc_ok = false;
         std::unique_ptr<BbQlScratch> sc_ptr;
@@ -5378,11 +5404,15 @@ int quickmaffs_bb_ql_profile_f64(
             sc_ptr = std::make_unique<BbQlScratch>(m, f, p_alloc);
             sc_ok = true;
         } catch (...) {
+#ifdef _OPENMP
             #pragma omp atomic write
+#endif
             err_flag = -4;
         }
 
+#ifdef _OPENMP
         #pragma omp for schedule(dynamic, 32)
+#endif
         for (size_t e = 0; e < e_count; ++e) {
             if (!sc_ok) continue;
             BbQlScratch& sc = *sc_ptr;
@@ -6560,7 +6590,9 @@ int quickmaffs_bb_ql_boundaries_f64(
 #endif
 
     int err_flag = 0;
+#ifdef _OPENMP
     #pragma omp parallel num_threads(eff_threads) if (n_pats >= 32 && eff_threads > 1)
+#endif
     {
         bool sc_ok = false;
         std::unique_ptr<BbBdScratch> sc_ptr;
@@ -6568,10 +6600,14 @@ int quickmaffs_bb_ql_boundaries_f64(
             sc_ptr = std::make_unique<BbBdScratch>(m, f);
             sc_ok = true;
         } catch (...) {
+#ifdef _OPENMP
             #pragma omp atomic write
+#endif
             err_flag = -4;
         }
+#ifdef _OPENMP
         #pragma omp for schedule(dynamic, 32)
+#endif
         for (size_t p = 0; p < n_pats; ++p) {
             if (!sc_ok) continue;
             BbBdScratch& sc = *sc_ptr;
@@ -7838,7 +7874,9 @@ int splicing_ql_cm_impl(
     const size_t p_alloc = has_sample_cl ? p_sample_cl : 1;
     int err_flag = 0;
 
+#ifdef _OPENMP
     #pragma omp parallel num_threads(eff_threads) if (n_cl >= 16 && eff_threads > 1)
+#endif
     {
         bool sc_ok = false;
         std::unique_ptr<CmQlScratch> sc_ptr;
@@ -7852,11 +7890,15 @@ int splicing_ql_cm_impl(
             vscale_sub_buf.resize(m);
             sc_ok = true;
         } catch (...) {
+#ifdef _OPENMP
             #pragma omp atomic write
+#endif
             err_flag = -4;
         }
 
+#ifdef _OPENMP
         #pragma omp for schedule(dynamic, 16)
+#endif
         for (size_t c = 0; c < n_cl; ++c) {
             if (!sc_ok) continue;
             CmQlScratch& sc = *sc_ptr;
@@ -7869,7 +7911,9 @@ int splicing_ql_cm_impl(
                 sc.ensure(J);
             } catch (...) {
                 sc.cap_j = 0;
+#ifdef _OPENMP
                 #pragma omp atomic write
+#endif
                 err_flag = -4;
                 continue;
             }
@@ -8650,7 +8694,9 @@ int splicing_ql_cm_null_moments_impl(
     const bool want_moments = (out_cl_phi_num != nullptr && out_cl_phi_den != nullptr);
     int err_flag = 0;
 
+#ifdef _OPENMP
     #pragma omp parallel num_threads(eff_threads) if (n_cl >= 16 && eff_threads > 1)
+#endif
     {
         bool sc_ok = false;
         std::unique_ptr<CmQlScratch> sc_ptr;
@@ -8658,11 +8704,15 @@ int splicing_ql_cm_null_moments_impl(
             sc_ptr = std::make_unique<CmQlScratch>(m, f_alloc, 1);
             sc_ok = true;
         } catch (...) {
+#ifdef _OPENMP
             #pragma omp atomic write
+#endif
             err_flag = -4;
         }
 
+#ifdef _OPENMP
         #pragma omp for schedule(dynamic, 16)
+#endif
         for (size_t c = 0; c < n_cl; ++c) {
             if (!sc_ok) continue;
             CmQlScratch& sc = *sc_ptr;
@@ -8675,7 +8725,9 @@ int splicing_ql_cm_null_moments_impl(
                 sc.ensure(J);
             } catch (...) {
                 sc.cap_j = 0;
+#ifdef _OPENMP
                 #pragma omp atomic write
+#endif
                 err_flag = -4;
                 continue;
             }
@@ -9172,7 +9224,9 @@ int quickmaffs_bb_cond_tail_f64(
     (void)n_threads;
 #endif
 
+#ifdef _OPENMP
     #pragma omp parallel for schedule(dynamic, 64) num_threads(eff_threads) if (n_events >= 256 && eff_threads > 1)
+#endif
     for (size_t i = 0; i < n_events; ++i) {
         out_p_bb_cond[i] = bb_cond_tail_scalar(s1_ptr[i], s_tot_ptr[i], q0_ptr[i], tau_ptr[i]);
     }
@@ -9202,7 +9256,9 @@ int quickmaffs_bb_cond_tail_hypergeom_f64(
     (void)n_threads;
 #endif
 
+#ifdef _OPENMP
     #pragma omp parallel for schedule(dynamic, 64) num_threads(eff_threads) if (n_events >= 256 && eff_threads > 1)
+#endif
     for (size_t i = 0; i < n_events; ++i) {
         out_p_bb_cond[i] = bb_cond_tail_scalar(
             s1_ptr[i], s_tot_ptr[i], q0_ptr[i], tau_ptr[i], n1_ptr[i], n0_ptr[i]
@@ -9285,7 +9341,9 @@ int quickmaffs_bb_profile_lrt_f64(
     const double qnan = std::numeric_limits<double>::quiet_NaN();
     int err_flag = 0;
 
+#ifdef _OPENMP
     #pragma omp parallel num_threads(eff_threads) if (e_count >= 32 && eff_threads > 1)
+#endif
     {
         bool sc_ok = false;
         std::unique_ptr<BbQlScratch> sc_ptr;
@@ -9295,11 +9353,15 @@ int quickmaffs_bb_profile_lrt_f64(
             gamma_warm_buf.resize(f);
             sc_ok = true;
         } catch (...) {
+#ifdef _OPENMP
             #pragma omp atomic write
+#endif
             err_flag = -4;
         }
 
+#ifdef _OPENMP
         #pragma omp for schedule(dynamic, 32)
+#endif
         for (size_t e = 0; e < e_count; ++e) {
             if (!sc_ok) continue;
             BbQlScratch& sc = *sc_ptr;

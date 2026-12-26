@@ -62,8 +62,7 @@ static inline int resolve_threads(size_t n_threads) {
 #ifdef _OPENMP
     int max_t = std::max(omp_get_max_threads(), 1);
     if (n_threads > 0) {
-        int req = static_cast<int>(n_threads);
-        return std::max(1, std::min(req, max_t));
+        return static_cast<int>(std::min<size_t>(n_threads, static_cast<size_t>(max_t)));
     }
     return max_t;
 #else
@@ -1331,7 +1330,8 @@ static bool cr2_q_and_marginal_single(
         if (!std::isfinite(beta_w[k])) fin_bw = false;
     }
 
-    const size_t qq = static_cast<size_t>(q * q);
+    const size_t qs = static_cast<size_t>(q);
+    const size_t qq = qs * qs;
     sc.S_act.resize(H * qq);
     sc.M_h.resize(H * qq);
     const size_t vm_dim = (q == 1) ? 1 : 3;
@@ -2071,8 +2071,10 @@ static bool polish_stage_a_single(
     wk.I_wu1.assign(H, 0.0);
     wk.I_wz0.assign(r, 0.0);
     wk.I_wz1.assign(r, 0.0);
-    wk.U_h_w.assign(H * static_cast<size_t>(q), 0.0);
-    wk.H_h_ww.assign(H * static_cast<size_t>(q * q), 0.0);
+    const size_t qs = static_cast<size_t>(q);
+    const size_t qq = qs * qs;
+    wk.U_h_w.assign(H * qs, 0.0);
+    wk.H_h_ww.assign(H * qq, 0.0);
 
     for (size_t i = 0; i < N; ++i) {
         const size_t h = static_cast<size_t>(h_s[i]);
@@ -2089,8 +2091,8 @@ static bool polish_stage_a_single(
             const double* az0 = wk.A_z_pad.data() + mi * r;
             for (size_t j = 0; j < r; ++j) wk.I_wz0[j] += x * (l0 * qrow[j] - wv * az0[j]);
         }
-        wk.U_h_w[h * static_cast<size_t>(q) + 0] += x * m0 - d_s[i] * xbi + wv * a0;
-        wk.H_h_ww[h * static_cast<size_t>(q * q) + 0] += wv * (wk.H0_0_pad[mi] * x2 - 2.0 * x * a0 + b0);
+        wk.U_h_w[h * qs + 0] += x * m0 - d_s[i] * xbi + wv * a0;
+        wk.H_h_ww[h * qq + 0] += wv * (wk.H0_0_pad[mi] * x2 - 2.0 * x * a0 + b0);
 
         if (q == 2) {
             const double g_i = (mi > 0) ? g_m[mi - 1] : 0.0;
@@ -2246,7 +2248,7 @@ static bool polish_stage_a_single(
         out_U_prof[a] = U_w[a];
         out_beta_w[a] = bw[a];
     }
-    std::memcpy(out_I_prof, I_prof, static_cast<size_t>(q * q) * sizeof(double));
+    std::memcpy(out_I_prof, I_prof, (static_cast<size_t>(q) * static_cast<size_t>(q)) * sizeof(double));
     out_beta_b = beta_b;
     if (r > 0) std::memcpy(out_gamma, wk.gam_c.data(), r * sizeof(double));
     std::memcpy(out_u, wk.u_c.data(), H * sizeof(double));
@@ -2827,7 +2829,7 @@ static bool polish_stage_b_single(
             }
         }
     } else {
-        std::memcpy(I_prof, I_ww_cur, static_cast<size_t>(q * q) * sizeof(double));
+        std::memcpy(I_prof, I_ww_cur, (static_cast<size_t>(q) * static_cast<size_t>(q)) * sizeof(double));
     }
     if (q == 2) {
         I_prof[1] = I_prof[2] = 0.5 * (I_prof[1] + I_prof[2]);
@@ -2842,8 +2844,10 @@ static bool polish_stage_b_single(
     // Exact Lin-Wei hospital residuals and hospital 2x2 info blocks at converged MLE
     wk.xbar_pad[0] = 0.0;
     for (size_t m = 0; m < M; ++m) wk.xbar_pad[m + 1] = wk.xbar[m];
-    wk.U_h_w.assign(H * static_cast<size_t>(q), 0.0);
-    wk.H_h_ww.assign(H * static_cast<size_t>(q * q), 0.0);
+    const size_t qs = static_cast<size_t>(q);
+    const size_t qq = qs * qs;
+    wk.U_h_w.assign(H * qs, 0.0);
+    wk.H_h_ww.assign(H * qq, 0.0);
 
     if (q == 1) {
         wk.A0_pad.resize(M + 1);
@@ -2995,7 +2999,7 @@ static bool polish_stage_b_single(
         out_beta_w[0] = bw[0];
         out_beta_w[1] = bw[1];
     }
-    std::memcpy(out_I_prof, I_prof, static_cast<size_t>(q * q) * sizeof(double));
+    std::memcpy(out_I_prof, I_prof, (static_cast<size_t>(q) * static_cast<size_t>(q)) * sizeof(double));
     return true;
 }
 
@@ -4867,12 +4871,16 @@ int quickmaffs_survival_mundlak_winsorize_f64(
     const bool finite_huber = std::isfinite(c_huber);
     [[maybe_unused]] const int eff_threads = resolve_threads(n_threads);
 
+#ifdef _OPENMP
     #pragma omp parallel num_threads(eff_threads)
+#endif
     {
         std::vector<double> m_raw(H), clip_mean(H), ew(N), xclip(N), xrec(N);
         std::vector<double> buf_m(n_multi), dev_m(n_multi), abs_m(n_multi), nz_buf(n_multi);
 
+#ifdef _OPENMP
         #pragma omp for schedule(static)
+#endif
         for (size_t g = 0; g < B; ++g) {
             const double* row = E_b + g * N;
             std::fill(m_raw.begin(), m_raw.end(), 0.0);
@@ -5086,10 +5094,13 @@ int quickmaffs_survival_fubini_batch_f64(
     }
 
     const bool use_u = (use_u_int != 0);
-    const size_t qq = static_cast<size_t>(q * q);
+    const size_t qs = static_cast<size_t>(q);
+    const size_t qq = qs * qs;
     [[maybe_unused]] const int eff_threads = resolve_threads(n_threads);
 
+#ifdef _OPENMP
     #pragma omp parallel num_threads(eff_threads)
+#endif
     {
         std::vector<double> xbar(M), xbar_pad(M + 1);
         std::vector<double> A0(M + 1), B0(M + 1), A1(M + 1), A2(M + 1), B1(M + 1), B2(M + 1);
@@ -5101,7 +5112,9 @@ int quickmaffs_survival_fubini_batch_f64(
         std::vector<double> c_b(dim0), q_b(dim0);
         Cr2Scratch cr2_sc;
 
+#ifdef _OPENMP
         #pragma omp for schedule(static)
+#endif
         for (size_t g = 0; g < B; ++g) {
             if (!has_var_b[g]) {
                 out_ok[g] = 0;
@@ -5445,13 +5458,18 @@ int quickmaffs_survival_stage_a_polish_f64(
     }
     const int isa = detect_runtime_isa();
     [[maybe_unused]] const int eff_threads = resolve_threads(n_threads);
-    const size_t qq = static_cast<size_t>(q * q);
-    const size_t Hq = H * static_cast<size_t>(q);
+    const size_t qs = static_cast<size_t>(q);
+    const size_t qq = qs * qs;
+    const size_t Hq = H * qs;
 
+#ifdef _OPENMP
     #pragma omp parallel num_threads(eff_threads)
+#endif
     {
         StageBWork wk;
+#ifdef _OPENMP
         #pragma omp for schedule(dynamic, 4)
+#endif
         for (size_t k = 0; k < n_pol; ++k) {
             const bool ok = polish_stage_a_single(
                 isa, N, M, H, r, q,
@@ -5538,13 +5556,18 @@ int quickmaffs_survival_stage_b_polish_f64(
     }
     const int isa = detect_runtime_isa();
     [[maybe_unused]] const int eff_threads = resolve_threads(n_threads);
-    const size_t qq = static_cast<size_t>(q * q);
-    const size_t Hq = H * static_cast<size_t>(q);
+    const size_t qs = static_cast<size_t>(q);
+    const size_t qq = qs * qs;
+    const size_t Hq = H * qs;
 
+#ifdef _OPENMP
     #pragma omp parallel num_threads(eff_threads)
+#endif
     {
         StageBWork wk;
+#ifdef _OPENMP
         #pragma omp for schedule(dynamic, 4)
+#endif
         for (size_t k = 0; k < n_pol; ++k) {
             const bool ok = polish_stage_b_single(
                 isa, N, M, H, r, q,
@@ -5616,13 +5639,17 @@ int quickmaffs_el_spa_cr2_f64(
     [[maybe_unused]] const int eff_threads = resolve_threads(n_threads);
     const double nan_v = std::numeric_limits<double>::quiet_NaN();
 
+#ifdef _OPENMP
     #pragma omp parallel num_threads(eff_threads)
+#endif
     {
         std::vector<double> s_col(H), w_col(H), w_p2(H), e_col(H);
         std::vector<double> d_act(H), sq_d_act(H), u_act(H), ds_act(H);
         std::vector<size_t> idx_act(H);
 
+#ifdef _OPENMP
         #pragma omp for schedule(static)
+#endif
         for (size_t g = 0; g < G; ++g) {
             bool all_fin = true;
             double w_max = 0.0;
@@ -6510,12 +6537,16 @@ int quickmaffs_finegray_frailty_batch_f64(
     const size_t Mp1 = M + 1;
     const double tol_b = (polish_mode == 2) ? 1e-11 : 1e-8;
 
+#ifdef _OPENMP
     #pragma omp parallel num_threads(eff_threads)
+#endif
     {
         FgWork wk;
         std::vector<double> gam_ws(r_cov), u_ws(H);
 
+#ifdef _OPENMP
         #pragma omp for schedule(dynamic, 8)
+#endif
         for (size_t g = 0; g < B; ++g) {
             out_polished_null[g] = 0;
             out_polished_full[g] = 0;

@@ -1,9 +1,16 @@
 """quickmaffs (QuickMAFFS): Multi-modal Audited Fast Finite-Sample Statistics."""
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 
 import importlib
 
 from .pipeline import run_de
+from .eb import fit_f_dist_robustly, mccarthy_smyth_treat_p
+from .continuous import (
+    compute_continuous_ortho_multi_features,
+    run_continuous_de,
+    run_log_wls_de,
+    tmm_norm_factors,
+)
 from .huber_nb import fit_huber_nb_glm, nb_huber_moments_vec
 from .native_backend import wild_cluster_pvalues
 from .scale import (
@@ -19,8 +26,13 @@ from .scale import (
     test_equivalence,
 )
 from .inference import adaptive_cauchy_shrinkage, bh_adjust, detect_subpopulation_drivers, efron_empirical_null
-from .ihw import ihw_adjust, independent_abundance_covariate
-from .dispersion_test import test_differential_dispersion
+from .ihw import (
+    compute_ortho_multi_features,
+    ihw_adjust,
+    independent_abundance_covariate,
+    np_lfdr_adjust,
+)
+from .dispersion_test import generate_dispersion_feature_receipt, test_differential_dispersion
 from .multicontrast import (
     classify_trajectories,
     detect_latent_clusters,
@@ -216,6 +228,7 @@ _LAZY_PLUGIN_EXPORTS: dict[str, tuple[str, str]] = {
     # Streaming Continuous Manifold Donor-CR2 (Zero SciPy, Inspired by isocline MIT)
     "build_landmark_manifold": (".plugins.manifold", "build_landmark_manifold"),
     "combine_weighted_simes": (".plugins.manifold", "combine_weighted_simes"),
+    "generate_manifold_feature_receipt": (".plugins.manifold", "generate_manifold_feature_receipt"),
     "interpolate_cell_isoclines": (".plugins.manifold", "interpolate_cell_isoclines"),
     "run_manifold_de": (".plugins.manifold", "run_manifold_de"),
     "run_streaming_manifold_h5ad": (".plugins.manifold", "run_streaming_manifold_h5ad"),
@@ -224,14 +237,16 @@ _LAZY_PLUGIN_EXPORTS: dict[str, tuple[str, str]] = {
 }
 
 
+_LAZY_MODULES = (
+    "plugins", "junctions", "glmm_eb", "thinning", "spatial_reml",
+    "joint_multiomic", "causal_sens", "proof_carrier",
+)
+
+
 def __getattr__(name: str):
-    if name == "plugins":
-        mod = importlib.import_module(".plugins", __name__)
-        globals()["plugins"] = mod
-        return mod
-    if name == "junctions":
-        mod = importlib.import_module(".junctions", __name__)
-        globals()["junctions"] = mod
+    if name in _LAZY_MODULES:
+        mod = importlib.import_module("." + name, __name__)
+        globals()[name] = mod
         return mod
     if name in _LAZY_PLUGIN_EXPORTS:
         mod_name, attr_name = _LAZY_PLUGIN_EXPORTS[name]
@@ -246,8 +261,25 @@ def __dir__() -> list[str]:
     return sorted(set(globals()) | set(__all__))
 
 
+from .glmm_bridge import (
+    generate_bridge_tmt_receipt,
+    generate_glmm_receipt,
+    run_bridge_tmt_proteomics,
+    run_glmm_dataframe,
+)
+
 __all__ = [
+    "generate_bridge_tmt_receipt",
+    "generate_dispersion_feature_receipt",
+    "generate_glmm_receipt",
+    "generate_manifold_feature_receipt",
+    "run_bridge_tmt_proteomics", "run_glmm_dataframe",
     "run_de",
+    "run_continuous_de",
+    "run_log_wls_de",
+    "mccarthy_smyth_treat_p",
+    "tmm_norm_factors",
+    "compute_continuous_ortho_multi_features",
     "fit_huber_nb_glm",
     "nb_huber_moments_vec",
     "wild_cluster_pvalues",
@@ -265,6 +297,8 @@ __all__ = [
     "bh_adjust",
     "ihw_adjust",
     "independent_abundance_covariate",
+    "compute_ortho_multi_features",
+    "np_lfdr_adjust",
     "test_differential_dispersion",
     "run_multicontrast_cr2",
     "matrix_eb_cr2",
@@ -372,5 +406,6 @@ __all__ = [
     "verify_receipt_replay",
     # Wave 2-3 Domain APIs (lazy-forwarded from quickmaffs.plugins)
     *_LAZY_PLUGIN_EXPORTS.keys(),
-    "plugins",
+    *_LAZY_MODULES,
+    "fit_f_dist_robustly",
 ]

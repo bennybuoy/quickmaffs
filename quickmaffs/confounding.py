@@ -6,6 +6,47 @@ import numpy as np
 from ._design import intercept_weights
 
 
+def _guard_status(df, minimum):
+    if isinstance(minimum, (bool, np.bool_)) or not isinstance(minimum, (int, np.integer)) or minimum < 0:
+        raise ValueError("min_df_perp must be a non-negative integer")
+    return {"df_perp": df, "guard_triggered": bool(df < minimum)}
+
+
+def _df_guard(X, minimum):
+    scale = np.max(np.abs(X), axis=0, initial=0.)
+    rank = np.linalg.matrix_rank(X / np.where(scale, scale, 1.)) if X.size else 0
+    return _guard_status(int(len(X) - rank), minimum)
+
+
+def _profile_order(A):
+    """Order profiles independently of the opposite axis for seeded draws."""
+    # Extremes distinguish most continuous profiles. Resolve ties (e.g. counts)
+    # by the whole sorted profile, independent of floating point reduction order.
+    lo, hi = A.min(axis=1), A.max(axis=1)
+    order = np.lexsort((hi, lo))
+    tied = (np.diff(lo[order]) == 0) & (np.diff(hi[order]) == 0)
+    if tied.any():
+        ids = np.flatnonzero(np.r_[tied, False] | np.r_[False, tied])
+        rows = order[ids]
+        profiles = np.sort(A[rows], axis=1)
+        # Different binary profiles can have the same histogram. Refine
+        # ties by the histogram of the neighbours on the opposite axis.
+        idx = np.lexsort((*profiles.T[::-1], hi[rows], lo[rows]))
+        ordered = profiles[idx]
+        same = np.all(ordered[1:] == ordered[:-1], axis=1)
+        if same.any():
+            groups = np.cumsum(np.r_[True, ~same])
+            other = np.sort(A, axis=0)
+            cols = np.lexsort(other[::-1])
+            split = np.flatnonzero(np.any(other[:, cols[1:]] != other[:, cols[:-1]], axis=0)) + 1
+            refined = A[rows[idx]][:, cols]
+            for group in np.split(refined, split, axis=1):
+                if group.shape[1] > 1:
+                    group.sort(axis=1)
+            idx = idx[np.lexsort((*refined.T[::-1], groups))]
+        order[ids] = rows[idx]
+    return order
+
 
 def randomized_svd(
     M: np.ndarray,
@@ -14,12 +55,12 @@ def randomized_svd(
     n_iter: int = 2,
     rng: np.random.Generator | int | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Deterministic Halko-Martinsson-Tropp randomized truncated SVD (pure NumPy BLAS/LAPACK).
+    """Fully reorthogonalised block Lanczos SVD on the implicit A A.T.
 
-    Computes the top-`k` singular triplets `(U, s, Vt)` using subspace iteration with QR
-    re-orthogonalization and an exact `np.linalg.svd` on the tiny `(k + n_oversamples) x min(m, n)`
-    projected matrix. Automatically falls back to exact `np.linalg.svd(..., full_matrices=False)`
-    when `min(m, n) <= k + n_oversamples + 4` so small matrices are exact without overhead.
+    Retain all Krylov blocks for Rayleigh-Ritz extraction. At fixed rank
+    and iteration count the workspace scales linearly in both dimensions.
+    Near full rank use an exact thin SVD. Singular vector signs and bases
+    of tied singular spaces are arbitrary.
     """
     A = np.asarray(M, dtype=np.float64)
     if A.ndim != 2:
@@ -39,6 +80,12 @@ def randomized_svd(
         U, s, Vt = np.linalg.svd(A, full_matrices=False)
         return U[:, :k_eff], s[:k_eff], Vt[:k_eff, :]
 
+    return _block_lanczos(A, k_eff, p, n_iter, rng)
+
+
+def _block_lanczos(A, k_eff, p, n_iter, rng, values_only=False):
+    m, n = A.shape
+    min_dim = min(m, n)
     if rng is None:
         gen = np.random.default_rng(0)
     elif isinstance(rng, (int, np.integer)):
@@ -46,37 +93,43 @@ def randomized_svd(
     else:
         gen = rng
 
-    # Work in tall orientation (rows >= cols) so projected B has shape (l, min(m, n))
-    transpose = m < n
-    if transpose:
-        A_w = A.T
-        n_w = m
+    A_w = A.T if m < n else A
+    width = k_eff + p
+    start = np.empty((min_dim, width))
+    # The permutation screen already runs in canonical coordinates.
+    if values_only:
+        start[:] = gen.standard_normal(start.shape)
     else:
-        A_w = A
-        n_w = n
+        start[_profile_order(A_w.T)] = gen.standard_normal(start.shape)
+    block = A_w @ start
+    basis, images = [], []
+    for step in range(max(int(n_iter), 0) + 1):
+        # Compare with the incoming block, not the tiny remainder after
+        # projection. Otherwise roundoff can reintroduce a converged vector.
+        block_scale = np.linalg.norm(block)
+        for _ in range(2):
+            for q in basis:
+                block -= q @ (q.T @ block)
+        q, r = np.linalg.qr(block, mode="reduced")
+        u, d, _ = np.linalg.svd(r, full_matrices=False)
+        keep = d > block_scale * max(A_w.shape) * np.finfo(float).eps
+        if step and not keep.any():
+            break
+        q = q @ u[:, keep] if step or keep.sum() >= k_eff else q
+        basis.append(q)
+        images.append(A_w.T @ q)
+        if (keep.sum() < k_eff or step >= n_iter
+                or sum(b.shape[1] for b in basis) + width > min_dim):
+            break
+        block = A_w @ images[-1]
 
-    l = min(k_eff + p, n_w)
-    Omega = gen.standard_normal((n_w, l))
-    Y = A_w @ Omega
-    Q, _ = np.linalg.qr(Y, mode="reduced")
-
-    for _ in range(max(int(n_iter), 0)):
-        Z = A_w.T @ Q
-        Q_z, _ = np.linalg.qr(Z, mode="reduced")
-        Y = A_w @ Q_z
-        Q, _ = np.linalg.qr(Y, mode="reduced")
-
-    B = Q.T @ A_w  # tiny (l, min(m, n)) projected matrix
-    Ub, s, Vt = np.linalg.svd(B, full_matrices=False)
-    U = Q @ Ub
-
-    U_k = U[:, :k_eff]
-    s_k = s[:k_eff]
-    Vt_k = Vt[:k_eff, :]
-
-    if transpose:
-        return Vt_k.T, s_k, U_k.T
-    return U_k, s_k, Vt_k
+    if values_only:
+        return np.linalg.svd(np.hstack(images).T, compute_uv=False)[:k_eff]
+    left, d, vt = np.linalg.svd(np.hstack(images).T, full_matrices=False)
+    U = np.hstack(basis) @ left[:, :k_eff]
+    if m < n:
+        return vt[:k_eff].T, d[:k_eff], U.T
+    return U, d[:k_eff], vt[:k_eff]
 
 
 def _standardized_columns(X):
@@ -240,31 +293,48 @@ def pca_buja_eyuboglu(
     alpha: float = 0.05,
     seed: int = 42,
     design_X: np.ndarray | None = None,
+    min_df_perp: int = 20,
 ) -> dict[str, object]:
     """Fast PCA + Buja-Eyuboglu permutation rank selection (Zhou et al. 2022, PMC9552461).
 
-    Replaces PEER/SVA (>1,000x faster, strictly orthogonal factors, avoids factor collapse).
-    Projects BOTH observed expression and permuted replicates orthogonally to `[1, design_X]`
-    via rank-revealing SVD so standalone callers never recover known design columns as latent PCs.
-    Uses exact symmetric Gram `np.linalg.eigh` / `eigvalsh` when `min(M, N) <= 600` (exact
-    eigenvalues and ~2.5x faster on small/medium cohorts) and Halko-Martinsson-Tropp randomized
-    truncated SVD when `min(M, N) > 600` while preserving exact Marchenko-Pastur aspect ratio.
+    Project observed and permuted expression off [1, design_X]. Use thin
+    SVD on small inputs and block Lanczos for large screens. Set
+    min_df_perp=0 to disable the residual degrees of freedom guard.
     """
     Y = np.asarray(log_expr, dtype=np.float64)
     if Y.ndim != 2:
         raise ValueError(f"pca_buja_eyuboglu expects a 2D (G, N) array, got shape {Y.shape}.")
     G, N = Y.shape
     if G == 0 or N == 0:
-        return {"k_selected": 0, "pcs": np.zeros((N, 0)), "pve": np.zeros(0), "p_be": np.zeros(0)}
+        return dict(k_selected=0, pcs=np.zeros((N, 0)), pve=np.zeros(0), p_be=np.zeros(0))
 
-    wide = Y.astype(np.longdouble)
-    wide -= wide.mean(axis=1, keepdims=True)
-    peak = np.max(abs(wide))
-    Y = np.asarray(wide / peak if peak else wide, dtype=float)
+    design = np.ones((N, 1)) if design_X is None else np.asarray(design_X, float)
+    if design.ndim == 1:
+        design = design[:, None]
+    if design.ndim != 2 or len(design) != N:
+        raise ValueError("design_X must have one row per sample")
+    guard = _df_guard(np.column_stack([np.ones(N), design]), min_df_perp)
+    empty = dict(k_selected=0, pcs=np.zeros((N, 0)), pve=np.zeros(0), p_be=np.zeros(0), **guard)
+    if guard["guard_triggered"]:
+        return empty
+    # Preserve common-origin precision without allocating G x N long doubles.
+    rows, cols = _profile_order(Y), _profile_order(Y.T)
+    centered = np.empty_like(Y, order="C")
+    for i in range(0, G, 256):
+        wide = Y[rows[i:i+256]].astype(np.longdouble)
+        wide -= wide.mean(axis=1, keepdims=True)
+        centered[i:i+256] = wide[:, cols]
+    Y = centered
+    peak = max(abs(Y.min()), abs(Y.max()))
+    if peak:
+        Y /= peak
+    y_norm = float(np.linalg.norm(Y))
+    row_rms = np.sqrt(np.einsum("ij,ij->i", Y, Y) / N)
+    Yc = Y
     Q_x = None
     df_x = 1
     if design_X is not None:
-        X_d = np.asarray(design_X, dtype=np.float64)
+        X_d = design[cols]
         if X_d.ndim == 1:
             X_d = X_d[:, None]
         if X_d.shape[0] != N:
@@ -275,24 +345,26 @@ def pca_buja_eyuboglu(
         Q_x = u_x[:, s_x > tol_x]
         df_x = int(Q_x.shape[1])
         # Project observed matrix orthogonally to span([1, design_X]) (simultaneously row-centers!)
-        Yc = Y - (Y @ Q_x) @ Q_x.T
+        for i in range(0, G, 512):
+            part = Yc[i:i+512]
+            part -= (part @ Q_x) @ Q_x.T
     else:
-        Yc = Y - Y.mean(axis=1, keepdims=True)
-
-    y_norm = float(np.linalg.norm(Y))
+        Yc -= Yc.mean(axis=1, keepdims=True)
     r_norm = float(np.linalg.norm(Yc))
     if y_norm <= 0.0 or r_norm <= 1e-10 * y_norm:
-        return {"k_selected": 0, "pcs": np.zeros((N, 0)), "pve": np.zeros(0), "p_be": np.zeros(0)}
+        return empty
 
-    row_rms = np.sqrt(np.mean(Y * Y, axis=1))
-    sd = Yc.std(axis=1, keepdims=True)
+    sd = np.sqrt(np.einsum("ij,ij->i", Yc, Yc)[:, None] / N)
     keep = sd[:, 0] > np.maximum(1e-12 * sd.max(initial=0.), 1e-10 * row_rms)
-    Ys = Yc[keep] / sd[keep]  # (Gk, N), remains strictly orthogonal to Q_x
+    del centered, Y
+    Ys = Yc if keep.all() else Yc[keep]
+    del Yc
+    Ys /= sd[keep]  # (Gk, N), remains strictly orthogonal to Q_x
     Gk = Ys.shape[0]
     g_sub = min(Gk, 2000)
     k_cap = min(int(max_k), g_sub - 1, N - df_x)
     if k_cap <= 0:
-        return {"k_selected": 0, "pcs": np.zeros((N, 0)), "pve": np.zeros(0), "p_be": np.zeros(0)}
+        return empty
 
     # Match gene count g_sub identically between observed and permuted spectra (exact MP aspect ratio)
     rng = np.random.default_rng(seed)
@@ -305,13 +377,10 @@ def pca_buja_eyuboglu(
         if total_var <= 1e-12:
             return np.zeros(k_cap, dtype=np.float64)
         if min(m_rows, n_cols) <= 600:
-            gram = (M.T @ M) / m_rows if n_cols <= m_rows else (M @ M.T) / m_rows
-            ev_all = np.linalg.eigvalsh(gram)[::-1]
-            ev = np.maximum(ev_all[:k_cap], 0.0)
-            return ev / total_var
-        _, s_top, _ = randomized_svd(M, k=k_cap, n_oversamples=12, n_iter=2, rng=svd_rng)
-        ev = (s_top ** 2) / m_rows
-        return ev / total_var
+            s_top = np.linalg.svd(M, compute_uv=False)[:k_cap]
+        else:
+            s_top = _block_lanczos(M, k_cap, 12, 2, svd_rng, values_only=True)
+        return s_top**2 / (m_rows * total_var)
 
     pve = _pve_spectrum(Y_sub, np.random.default_rng(seed + 1))
     null_pve = np.zeros((n_perm, k_cap), dtype=np.float64)
@@ -320,9 +389,8 @@ def pca_buja_eyuboglu(
     sample_sd = np.sqrt(np.mean(Y_sub**2, axis=0))
     standardized = Y_sub / np.where(sample_sd > 0, sample_sd, 1.0)
     for b in range(n_perm):
-        Yp = np.empty_like(Y_sub)
-        for j in range(g_sub):
-            Yp[j] = standardized[j, rng.permutation(N)] * sample_sd
+        Yp = rng.permuted(standardized, axis=1)
+        Yp *= sample_sd
         if Q_x is not None:
             Yp = Yp - (Yp @ Q_x) @ Q_x.T
         else:
@@ -339,27 +407,8 @@ def pca_buja_eyuboglu(
 
     # Compute full-gene right singular vectors ONLY for the selected top k_sel components
     if k_sel > 0:
-        if min(Gk, N) <= 600:
-            if N <= Gk:
-                gram_y = (Ys.T @ Ys) / Gk
-                eigvals, eigvecs = np.linalg.eigh(gram_y)
-                order = np.argsort(eigvals)[::-1][:k_sel]
-                pcs_sel = eigvecs[:, order]
-            else:
-                gram_y = Ys @ Ys.T
-                eigvals, u_vecs = np.linalg.eigh(gram_y)
-                order = np.argsort(eigvals)[::-1][:k_sel]
-                s_sel = np.sqrt(np.maximum(eigvals[order], 1e-30))
-                pcs_sel = Ys.T @ (u_vecs[:, order] / s_sel[None, :])
-        else:
-            _, _, vt_sel = randomized_svd(
-                Ys,
-                k=k_sel,
-                n_oversamples=12,
-                n_iter=2,
-                rng=np.random.default_rng(seed + 10000),
-            )
-            pcs_sel = vt_sel.T
+        _, _, vt_sel = randomized_svd(Ys, k_sel, rng=seed + 10000) if min(Gk, N) > 600 else np.linalg.svd(Ys, full_matrices=False)
+        pcs_sel = vt_sel[:k_sel].T
         if Q_x is not None and pcs_sel.shape[1] > 0:
             pcs_sel = pcs_sel - Q_x @ (Q_x.T @ pcs_sel)
             pcs_sel, _ = np.linalg.qr(pcs_sel, mode="reduced")
@@ -368,7 +417,8 @@ def pca_buja_eyuboglu(
 
     return {
         "k_selected": k_sel,
-        "pcs": pcs_sel,
+        **guard,
+        "pcs": pcs_sel[np.argsort(cols)],
         "pve": pve,
         "p_be": p_be,
     }
@@ -385,7 +435,8 @@ def _stratified_gene_folds(
     G_valid = int(Y_valid.shape[0])
     folds = np.empty(G_valid, dtype=np.int64)
     rng = np.random.default_rng(int(seed))
-    row_mean = np.mean(Y_valid, axis=1) if stratify_by_abundance else None
+    canonical = _profile_order(Y_valid)
+    row_mean = np.mean(np.sort(Y_valid, axis=1), axis=1) if stratify_by_abundance else None
 
     def _assign_subset(indices: np.ndarray) -> None:
         if indices.size == 0:
@@ -404,12 +455,12 @@ def _stratified_gene_folds(
             pos = end
 
     if nc_mask is not None:
-        ctrl_idx = np.flatnonzero(nc_mask)
-        non_ctrl_idx = np.flatnonzero(~nc_mask)
+        ctrl_idx = canonical[nc_mask[canonical]]
+        non_ctrl_idx = canonical[~nc_mask[canonical]]
         _assign_subset(ctrl_idx)
         _assign_subset(non_ctrl_idx)
     else:
-        _assign_subset(np.arange(G_valid, dtype=np.int64))
+        _assign_subset(canonical)
     return folds
 
 
@@ -471,6 +522,7 @@ def pca_be_surrogate_factors(
     cross_fitted: bool = False,
     n_gene_folds: int = 2,
     stratify_by_abundance: bool = True,
+    min_df_perp: int = 20,
 ) -> dict[str, object]:
     """Estimate latent surrogate factors via Buja-Eyuboglu residual PCA with explicit identification.
 
@@ -488,6 +540,14 @@ def pca_be_surrogate_factors(
          `Delta_T` across all eligible genes via Tukey-biweight IRLS + Marchenko-Pastur EIV
          de-attenuation (`mode="cate_unorthogonalized"`), appropriate only when >50% of genes
          are treatment-null.
+
+    Below min_df_perp residual degrees of freedom in [1, design_X], return
+    no factors and guard_triggered=True. Set min_df_perp=0 to opt out.
+    In sparse mode a directional residual can restrict alignment to the
+    modal genes. A weak majority or a large one-sided subtraction can
+    veto alignment altogether. Inspect biology_veto and veto_action
+    (fold_biology_veto and fold_veto_action for cross-fitting). This
+    sensitivity analysis cannot distinguish arbitrary biology from batch.
 
     When `cross_fitted=True`, valid genes are split into `n_gene_folds` folds (stratified by
     marginal mean abundance when `stratify_by_abundance=True`, or uniform random independent of
@@ -545,6 +605,7 @@ def pca_be_surrogate_factors(
         else ("cate_unorthogonalized" if unorthogonalize else "orthogonal")
     )
 
+    guard = _df_guard(np.column_stack([np.ones(N), X_d]), min_df_perp)
     # The expected log-normalized expression of low counts still depends on depth.
     X_sel = X_d
     if log_depth is not None:
@@ -580,10 +641,11 @@ def pca_be_surrogate_factors(
         )
         gene_fold_ids[finite_rows] = valid_folds
 
-        if G < max(2 * K_folds, 20) or N < 12 or k_cap <= 0:
+        if guard["guard_triggered"] or G < max(2 * K_folds, 20) or k_cap <= 0:
             empty_pcs = np.zeros((N, 0), dtype=np.float64)
             return {
                 "k_selected": 0,
+                **guard,
                 "k_be_raw": 0,
                 "mode": mode_label,
                 "pcs": empty_pcs,
@@ -622,6 +684,7 @@ def pca_be_surrogate_factors(
                     unorthogonalize=unorthogonalize,
                     min_var_frac=min_var_frac,
                     cross_fitted=False,
+                    min_df_perp=min_df_perp,
                 )
             except ValueError as exc:
                 if nc_oof is not None:
@@ -652,6 +715,7 @@ def pca_be_surrogate_factors(
 
         out_cf: dict[str, object] = {
             "k_selected": int(pcs_consensus.shape[1]),
+            **guard,
             "k_be_raw": int(min(fold_k_be_raw)) if fold_k_be_raw else 0,
             "mode": mode_label if not all_orth else "orthogonal",
             "pcs": pcs_consensus,
@@ -664,14 +728,20 @@ def pca_be_surrogate_factors(
             "fold_pcs": fold_pcs,
             "fold_k_selected": fold_k_selected,
             "fold_modes": fold_modes,
+            "fold_V_alpha": [r.get("V_alpha") for r in fold_results],
+            "fold_veto_action": [r.get("veto_action", "none") for r in fold_results],
+            "fold_modal_frac": [r.get("modal_frac") for r in fold_results],
+            "fold_biology_veto": [r.get("biology_veto", False) for r in fold_results],
+            "biology_veto": any(r.get("biology_veto", False) for r in fold_results),
         }
         if nc_mask is not None:
             out_cf["n_negative_controls"] = int(np.sum(nc_mask))
         return out_cf
 
-    if G == 0 or N < 12 or k_cap <= 0:
+    if guard["guard_triggered"] or G == 0 or k_cap <= 0:
         return {
             "k_selected": 0,
+            **guard,
             "k_be_raw": 0,
             "mode": mode_label,
             "pcs": np.zeros((N, 0), dtype=np.float64),
@@ -679,12 +749,13 @@ def pca_be_surrogate_factors(
             "p_be": np.zeros(0, dtype=np.float64),
         }
 
-    be = pca_buja_eyuboglu(Y, max_k=k_cap, n_perm=n_perm, alpha=alpha, seed=seed, design_X=X_sel)
+    be = pca_buja_eyuboglu(Y, max_k=k_cap, n_perm=n_perm, alpha=alpha, seed=seed, design_X=X_sel, min_df_perp=0)
     k_be_orig = int(be["k_selected"])
     k_sel = k_be_orig
     if k_sel <= 0:
         return {
             "k_selected": 0,
+            **guard,
             "k_be_raw": 0,
             "mode": mode_label,
             "pcs": np.zeros((N, 0), dtype=np.float64),
@@ -724,6 +795,7 @@ def pca_be_surrogate_factors(
         if k_sel <= 0:
             return {
                 "k_selected": 0,
+                **guard,
                 "k_be_raw": k_be_orig,
                 "mode": mode_label,
                 "pcs": np.zeros((N, 0), dtype=np.float64),
@@ -734,6 +806,7 @@ def pca_be_surrogate_factors(
     if Gk < max(20, 2 * k_sel):
         return {
             "k_selected": 0,
+            **guard,
             "k_be_raw": k_be_orig,
             "mode": mode_label,
             "pcs": np.zeros((N, 0), dtype=np.float64),
@@ -747,17 +820,8 @@ def pca_be_surrogate_factors(
     if k_sel <= be["pcs"].shape[1]:
         Z_perp = be["pcs"][:, :k_sel]
     else:
-        if min(Gk, N) <= 600:
-            if N <= Gk:
-                eigvals_z, eigvecs_z = np.linalg.eigh((Yres_s.T @ Yres_s) / float(Gk))
-                Z_perp = eigvecs_z[:, np.argsort(eigvals_z)[::-1][:k_sel]]
-            else:
-                eigvals_z, u_z = np.linalg.eigh(Yres_s @ Yres_s.T)
-                ord_z = np.argsort(eigvals_z)[::-1][:k_sel]
-                Z_perp = Yres_s.T @ (u_z[:, ord_z] / np.sqrt(np.maximum(eigvals_z[ord_z], 1e-30))[None, :])
-        else:
-            _, _, vt_z = randomized_svd(Yres_s, k=k_sel, n_oversamples=12, n_iter=2, rng=np.random.default_rng(seed + 20000))
-            Z_perp = vt_z.T
+        _, _, vt_z = randomized_svd(Yres_s, k_sel, rng=seed + 20000)
+        Z_perp = vt_z.T
         Z_perp = Z_perp - Q_all @ (Q_all.T @ Z_perp)
         Z_perp, _ = np.linalg.qr(Z_perp, mode="reduced")
 
@@ -773,6 +837,7 @@ def pca_be_surrogate_factors(
                 k_sel = int(Z_perp.shape[1])
         return {
             "k_selected": k_sel,
+            **guard,
             "k_be_raw": k_be_orig,
             "mode": "orthogonal",
             "pcs": Z_perp,
@@ -787,6 +852,7 @@ def pca_be_surrogate_factors(
     if not len(non_const):
         return {
             "k_selected": k_sel,
+            **guard,
             "k_be_raw": k_be_orig,
             "mode": "orthogonal",
             "pcs": Z_perp,
@@ -857,13 +923,12 @@ def pca_be_surrogate_factors(
                                 c_est = c_cand[est_mask]
                                 c_eq_est = c_eq_unit[est_mask]
 
-    # For prespecified treatment-null controls with an explicit contrast (1-D or 2-D multi-contrast),
+    # With an explicit contrast (1-D or 2-D multi-contrast),
     # align strictly along the Frisch-Waugh tested contrast subspace (orthogonal to intercept & nuisance covariates)
     # so nuisance-covariate effects on controls never corrupt the contrast alignment.
     Q_xc = np.zeros((N, 0), dtype=np.float64)
     if (
-        nc_mask is not None
-        and c_eq_est.shape[0] > 0
+        c_eq_est.shape[0] > 0
         and u_d is not None
         and s_d is not None
         and vt_d is not None
@@ -891,6 +956,7 @@ def pca_be_surrogate_factors(
     if Q_xc.shape[1] == 0:
         return {
             "k_selected": k_sel,
+            **guard,
             "k_be_raw": k_be_orig,
             "mode": "orthogonal",
             "pcs": Z_perp,
@@ -954,7 +1020,41 @@ def pca_be_surrogate_factors(
         Gw = G_fit * w_g[:, None]
         Delta_T = np.linalg.solve(Gw.T @ G_fit + 1e-8 * np.eye(k_sel), Gw.T @ B_fit)
 
-    W_full = Z_perp + Q_xc @ (Delta_T * deatten[:, None]).T
+    # Each B column is in unit-length sample coordinates and each gene
+    # is in residual SD units. Allow for loading noise in the modal check.
+    aligned = Delta_T * deatten[:, None]
+    residual = B_Q - Gamma_hat @ aligned
+    noise = np.sqrt(1 + np.sum(aligned**2, axis=0))
+    z = residual / noise
+    modal = np.abs(z) <= 2.5
+    modal_frac = float(np.min(modal.mean(axis=0)))
+    imbalance = np.abs((z > 2.5).mean(axis=0) - (z < -2.5).mean(axis=0))
+    # Also check the removed component itself: an aligned one-sided
+    # programme could otherwise look perfectly null after subtraction.
+    removed = Gamma_hat @ aligned
+    directional = np.abs((removed > 2.5).mean(axis=0) - (removed < -2.5).mean(axis=0))
+    hard_veto = nc_mask is None and (modal_frac < .55 or np.any(directional > .15))
+    # A strong *remaining* one-way programme is evidence against using
+    # all genes for alignment, not against the existence of a batch.
+    # Veto non-modal genes and refit with a free common origin. If the
+    # surviving genes cannot support the fit, veto the entire subtraction.
+    restrict = nc_mask is None and np.any(imbalance > .10)
+    if restrict and not hard_veto:
+        core = modal.all(axis=1)
+        hard_veto = core.sum() < max(20, .55 * Gk) or np.linalg.matrix_rank(G_fit[core]) < k_sel
+        if not hard_veto:
+            G_fit, B_fit = G_fit[core], B_fit[core]
+            G_fit = G_fit - G_fit.mean(axis=0)
+            B_fit = B_fit - B_fit.mean(axis=0)
+            Gw = G_fit
+            Delta_T = np.linalg.lstsq(G_fit, B_fit, rcond=None)[0]
+            aligned = Delta_T * deatten[:, None]
+    if hard_veto:
+        return dict(guard, k_selected=k_sel, k_be_raw=k_be_orig, mode="orthogonal",
+                    pcs=Z_perp, pcs_orthogonal=Z_perp, pve=be["pve"], p_be=be["p_be"],
+                    biology_veto=True, veto_action="orthogonal", modal_frac=modal_frac)
+
+    W_full = Z_perp + Q_xc @ aligned.T
     W_full = W_full - np.mean(W_full, axis=0, keepdims=True)
     norms = np.linalg.norm(W_full, axis=0)
 
@@ -970,6 +1070,7 @@ def pca_be_surrogate_factors(
         else np.array([], dtype=np.int64)
     )
 
+    selected = []
     kept_cols: list[np.ndarray] = []
     kept_gate_cols: list[np.ndarray] = []
     for j in range(k_sel):
@@ -982,6 +1083,7 @@ def pca_be_surrogate_factors(
         gate_try = confounding_preflight_gate(X_try, vif_warn=vif_max)
         if base_clean:
             if not bool(gate_try["collinearity_warning"]):
+                selected.append(j)
                 kept_cols.append(cand)
                 kept_gate_cols.append(cand_gate)
         else:
@@ -995,12 +1097,14 @@ def pca_be_surrogate_factors(
                     ok_c = False
                     break
             if ok_c:
+                selected.append(j)
                 kept_cols.append(cand)
                 kept_gate_cols.append(cand_gate)
 
     W_out = np.column_stack(kept_cols) if kept_cols else np.zeros((N, 0), dtype=np.float64)
     out_dict: dict[str, object] = {
         "k_selected": int(W_out.shape[1]),
+        **guard,
         "k_be_raw": k_be_orig,
         "mode": mode_label,
         "pcs": W_out,
@@ -1008,9 +1112,120 @@ def pca_be_surrogate_factors(
         "pve": be["pve"],
         "p_be": be["p_be"],
     }
+    out_dict.update(biology_veto=bool(restrict), modal_frac=modal_frac,
+                    veto_action="modal_only" if restrict else "none")
+    if selected and contrast is not None and np.ndim(contrast) == 1 and c_est.size:
+        # HC1 sandwich of the training-fold IRLS scores, conditional on the
+        # selected subspace, final robust weights and EIV multipliers.
+        dual = _contrast_dual(X_d, contrast)
+        errors = (B_fit - G_fit @ Delta_T) @ (Q_xc.T @ dual)
+        bread = np.linalg.inv(Gw.T @ G_fit + 1e-8 * np.eye(k_sel))
+        influence = ((Gw * errors[:, None]) @ bread) * (deatten / norms)
+        influence = influence[:, selected]
+        m = len(influence)
+        out_dict["V_alpha"] = influence.T @ influence * (m / (m - k_sel))
     if nc_mask is not None:
         out_dict["n_negative_controls"] = n_ctrl
     return out_dict
+
+
+def _contrast_dual(X, contrast):
+    scale = np.max(np.abs(X), axis=0)
+    scale = np.where(scale, scale, 1.)
+    return np.linalg.lstsq((X / scale).T, np.asarray(contrast) / scale, rcond=None)[0]
+
+
+def joint_factor_variance(X, contrast, W, gamma, V_alpha, weights):
+    """Variance of delta - gamma @ alpha in the units of the linear predictor.
+
+    W = X A + Z with X.T Z = 0, alpha = contrast @ A. Supply G x k
+    coefficients from a joint [X,W] fit, k x k covariance of the estimated
+    alpha in those same factor coordinates and positive G x N likelihood
+    information weights. Applicable to PCA and RUV factors. For example,
+    Gaussian log-expression uses inverse residual variances. This is the
+    independent training/test product variance conditional on Z and weights.
+    It does not account for subspace selection or reuse of test genes.
+    """
+    X, contrast, W, gamma, V_alpha, weights = (
+        np.asarray(a, float) for a in (X, contrast, W, gamma, V_alpha, weights)
+    )
+    n, k = W.shape
+    if (X.ndim != 2 or len(X) != n or contrast.shape != (X.shape[1],)
+            or gamma.shape != (len(weights), k) or weights.shape != (len(gamma), n)
+            or V_alpha.shape != (k, k) or not k or not np.all(weights > 0)
+            or not all(np.isfinite(a).all() for a in (X, contrast, W, gamma, V_alpha, weights))):
+        raise ValueError("Incompatible or non-finite joint Fisher inputs")
+    # Check PSD in correlation units so scaling cannot hide negative variance.
+    diagonal = np.diag(V_alpha)
+    sd = np.sqrt(np.where(diagonal > 0., diagonal, 1.))
+    corr = V_alpha / np.outer(sd, sd)
+    if (np.any(diagonal < 0.) or np.any(V_alpha[diagonal == 0.] != 0.)
+            or not np.allclose(corr, corr.T, rtol=1e-12, atol=1e-14)
+            or np.linalg.eigvalsh(corr).min() < -1e-12):
+        raise ValueError("V_alpha must be a positive semidefinite covariance")
+    scale = np.max(abs(X), axis=0)
+    scale = np.where(scale, scale, 1.)
+    Xeq = X / scale
+    dual = _contrast_dual(X, contrast)
+    if np.linalg.norm(Xeq.T @ dual - contrast / scale) > 1e-10 * np.linalg.norm(contrast / scale):
+        raise ValueError("Non-estimable contrast")
+    u, d, _ = np.linalg.svd(Xeq, full_matrices=False)
+    q = u[:, d > d[0] * max(X.shape) * np.finfo(float).eps]
+    w_norm = np.linalg.norm(W, axis=0)
+    if (np.any(w_norm == 0)
+            or np.linalg.matrix_rank(np.column_stack([q, W / w_norm])) < q.shape[1] + k):
+        raise ValueError("Factors must add independent columns to the design")
+    Z = W - q @ (q.T @ W)
+    norms = np.linalg.norm(Z, axis=0)
+    if np.any(norms <= 1e-12 * np.linalg.norm(W, axis=0)) or np.linalg.matrix_rank(Z / norms) < k:
+        raise ValueError("Factors must add independent columns to the design")
+    design = np.column_stack([q, Z / norms])
+    alpha = (dual @ W) / norms
+    va = V_alpha / np.outer(norms, norms)
+    c = dual @ q
+    out = np.empty(len(weights))
+    for start in range(0, len(out), 256):
+        sl = slice(start, start + 256)
+        fisher = design.T @ (weights[sl, :, None] * design)
+        cov = np.linalg.inv(fisher)
+        vg = cov[:, -k:, -k:]
+        cross = c @ cov[:, :-k, -k:]
+        g = gamma[sl] * norms
+        out[sl] = (c @ cov[:, :-k, :-k] @ c - 2 * (cross @ alpha)
+                   + alpha @ vg @ alpha + np.sum((g @ va) * g, axis=1)
+                   + np.einsum("ij,gji->g", va, vg))
+    if not np.all(np.isfinite(out) & (out >= 0)):
+        raise ValueError("Unstable joint information or invalid covariance")
+    return out
+
+
+def _adjust_joint_fit(fit, counts, X, contrast, W, va):
+    """Preserve robust/cluster floors, including the profile-null scale."""
+    from ._special import t_sf_two_sided
+    mask = fit["testable"] & ~fit["is_separated"]
+    if not mask.any():
+        return
+    mu, phi = fit["mu"][mask], fit["phi_mat"][mask]
+    expected = fit["sample_weights"] * mu / (1 + phi * mu)
+    # Negative Jacobian of the NB log-link score, with dispersion fixed.
+    observed = expected * (1 + phi * counts[mask]) / (1 + phi * mu)
+    gamma = fit["beta"][mask, X.shape[1]:]
+    args = X, contrast, W, gamma
+    zero = np.zeros_like(va)
+    conditional = joint_factor_variance(*args, zero, expected)
+    joint = joint_factor_variance(*args, va, expected)
+    curvature = joint_factor_variance(*args, va, observed)
+    # Existing sandwich already fits [X,W], hence already contains the
+    # conditional loading and cross terms. Add only the independent part.
+    extra = np.maximum(joint - conditional, 0.) / np.log(2.)**2
+    floor = np.maximum(joint, curvature) / np.log(2.)**2
+    for key in ("se_log2", "se_model_log2"):
+        fit[key][mask] = np.sqrt(np.maximum(fit[key][mask]**2 + extra, floor))
+    lfc, t = fit["lfc_log2"][mask], fit["t_stat"][mask]
+    se = np.divide(lfc, t, out=np.zeros_like(t), where=t != 0)
+    t_new = np.where(t == 0, 0., lfc / np.sqrt(np.maximum(se**2 + extra, floor)))
+    fit["t_stat"][mask] = t_new
+    fit["p_raw"][mask] = t_sf_two_sided(t_new, fit["df_eff"][mask])
 
 
 def ruv_iii_prps_factors(
@@ -1021,18 +1236,28 @@ def ruv_iii_prps_factors(
     k: int = 3,
     min_per_cell: int = 3,
     seed: int = 42,
-) -> dict[str, np.ndarray]:
+    min_df_perp: int = 20,
+    *,
+    design_X: np.ndarray | None = None,
+    contrast: np.ndarray | None = None,
+) -> dict[str, object]:
     """Automated RUV-III-PRPS unwanted-variation factor estimator (Molania et al. 2022, PMC9849124).
 
     Builds pseudo-samples within homogeneous (bio_stratum, batch_stratum) cells,
     treats pseudo-samples of the same biological stratum across batches as pseudo-replicates,
     and estimates unwanted variation factors W (N x k) via negative control genes.
-    Returns W (to include as design covariates or inspect) AND the RUV-III adjusted log matrix.
+    Returns W and adjusted log expression. Supply design_X (including an
+    intercept) and contrast for a Gaussian [X,W] contrast with joint SE
+    for non-controls. This conditions on the PRPS loadings and estimates
+    alignment uncertainty across negative controls. With no explicit design
+    the guard uses biological stratum indicators. Set min_df_perp=0 to opt out.
     """
     Y = np.asarray(log_expr, dtype=np.float64).T  # (N, G) to match Molania notation
     N, G = Y.shape
     from ._identifiers import _validate_bool_mask
     neg_idx = np.flatnonzero(_validate_bool_mask(neg_ctrl_mask, "neg_ctrl_mask", G))
+    if not isinstance(k, (int, np.integer)) or isinstance(k, (bool, np.bool_)) or k < 0:
+        raise ValueError("k must be a non-negative integer")
     if len(neg_idx) < max(k + 2, 10):
         raise ValueError("Need at least max(k+2, 10) negative control genes for RUV-III-PRPS.")
 
@@ -1040,6 +1265,27 @@ def ruv_iii_prps_factors(
 
     _, bio_strata = factor_ids(bio_strata, "bio_strata")
     _, batch_strata = factor_ids(batch_strata, "batch_strata")
+
+    if len(bio_strata) != N or len(batch_strata) != N:
+        raise ValueError("Strata must have one entry per sample")
+    if (design_X is None) != (contrast is None):
+        raise ValueError("Supply design_X and contrast together")
+    if design_X is None:
+        guard = _guard_status(N - len(np.unique(bio_strata)), min_df_perp)
+    else:
+        design_X = np.asarray(design_X, float)
+        if design_X.ndim != 2 or len(design_X) != N or np.shape(contrast) != (design_X.shape[1],):
+            raise ValueError("Invalid RUV design or contrast dimensions")
+        guard = _df_guard(design_X, min_df_perp)
+    controls = Y[:, neg_idx]
+    if not np.isfinite(controls).all():
+        raise ValueError("Non-finite negative control expression")
+    controls = controls - controls.min(axis=0)
+    controls -= controls.mean(axis=0)
+    if np.linalg.matrix_rank(controls) < min(k + 1, N - 1):
+        raise ValueError("Constant or collinear negative controls cannot support RUV")
+    if guard["guard_triggered"] or k == 0:
+        return dict(guard, W=np.zeros((N, 0)), Y_adj=log_expr.copy(), n_pseudo=np.array([0]))
 
     # Construct PRPS pseudo-samples
     pseudo_rows = []
@@ -1058,7 +1304,8 @@ def ruv_iii_prps_factors(
 
     if len(pseudo_rows) < k + 2:
         # Fallback: no valid PRPS across batches -> return empty factors
-        return {"W": np.zeros((N, 0)), "Y_adj": log_expr.copy(), "n_pseudo": np.array([len(pseudo_rows)])}
+        return dict(guard, W=np.zeros((N, 0)), Y_adj=log_expr.copy(),
+                    n_pseudo=np.array([len(pseudo_rows)]), rank_insufficient=True)
 
     Yp = np.vstack(pseudo_rows)  # (Mp, G)
     pseudo_bio = np.asarray(pseudo_bio)
@@ -1074,10 +1321,15 @@ def ruv_iii_prps_factors(
     _, s, vt = randomized_svd(R_Yp / unit, k=k, n_oversamples=12, n_iter=2, rng=np.random.default_rng(seed))
     k_use = int(min(k, len(s), np.sum(s > s.max(initial=0.) * np.finfo(float).eps * max(R_Yp.shape))))
     if k_use == 0:
-        return {"W": np.zeros((N, 0)), "Y_adj": log_expr.copy(), "n_pseudo": np.array([len(pseudo_rows)])}
+        return dict(guard, W=np.zeros((N, 0)), Y_adj=log_expr.copy(),
+                    n_pseudo=np.array([len(pseudo_rows)]), rank_insufficient=True)
 
     alpha_hat = (s[:k_use, None] * vt[:k_use, :])  # (k_use, G)
     alpha_c = alpha_hat[:, neg_idx]                # (k_use, nc)
+
+    singular = np.linalg.svd(alpha_c, compute_uv=False)
+    if singular[-1] <= max(singular[0] * 1e-10, s[0] * max(R_Yp.shape) * np.finfo(float).eps):
+        raise ValueError("Collinear negative control loadings in pseudo-replicates")
 
     # Regress centered negative controls (I - P_1) Y_c on alpha_c^T -> W_hat (N x k_use)
     Yc = Y[:, neg_idx]
@@ -1087,7 +1339,32 @@ def ruv_iii_prps_factors(
     alpha_hat *= unit
     Y_adj = (Y - W_hat @ alpha_hat).T  # back to (G, N)
 
+    if np.linalg.matrix_rank(W_hat) < k_use:
+        raise ValueError("Negative controls yield rank-deficient factors")
+    if design_X is not None:
+        dual = _contrast_dual(design_X, contrast)
+        loading = alpha_hat[:, neg_idx]
+        scores = dual @ (Yc_cent - W_hat @ loading)
+        influence = np.linalg.pinv(loading) * scores[:, None]
+        va = influence.T @ influence * len(scores) / (len(scores) - k_use)
+        D = np.column_stack([design_X, W_hat])
+        scales = np.linalg.norm(D, axis=0)
+        scales = np.where(scales, scales, 1.)
+        coef, _, rank, _ = np.linalg.lstsq(D / scales, Y, rcond=None)
+        if rank == N:
+            raise ValueError("No residual degrees of freedom for RUV contrast")
+        coef /= scales[:, None]
+        sigma2 = np.sum((Y - D @ coef)**2, axis=0) / (N - rank)
+        eligible = np.isfinite(sigma2) & (sigma2 > 0)
+        eligible[neg_idx] = False
+        se = np.full(G, np.nan)
+        weights = np.broadcast_to(1 / sigma2[eligible, None], (eligible.sum(), N))
+        se[eligible] = np.sqrt(joint_factor_variance(
+            design_X, contrast, W_hat, coef[-k_use:, eligible].T, va, weights
+        ))
+        guard.update(V_alpha=va, contrast_estimate=contrast @ coef[:-k_use], contrast_se=se)
     return {
+        **guard,
         "W": W_hat,
         "alpha": alpha_hat,
         "Y_adj": Y_adj,
@@ -1106,11 +1383,18 @@ def run_de_cross_fitted_pcabe(
 ) -> dict[str, object]:
     """Run differential expression with strictly out-of-fold gene-split cross-fitted PCA-BE.
 
+    Set joint_fisher=True with unorthogonalize=True or negative_control_mask
+    for joint NB information and training-fold alignment variance. The
+    orthogonal model fixes alpha at zero. No hidden batch effect aligned
+    with treatment can be identified without an assumption or controls.
+    min_df_perp=20 disables factors on small designs (zero disables the guard).
+
     Splits valid genes into `n_gene_folds` abundance-stratified folds, estimates latent
     sample factors `Z^{(-k)}` for each fold `k` strictly from the out-of-fold genes `G_{-k}`,
     fits each gene fold `G_k` using only `[X, Z^{(-k)}]`, and merges exact out-of-fold
     per-gene estimates before genome-wide FDR (BH/IHW), Cauchy shrinkage, and empirical null
-    calibration. Eliminates gene-level self-overfitting on small-N confounded cohorts.
+    calibration. Normalisation and abundance stratification can still share
+    information across folds.
     """
     from .huber_nb import fit_huber_nb_glm
     from .ihw import ihw_adjust, independent_abundance_covariate
@@ -1167,6 +1451,10 @@ def run_de_cross_fitted_pcabe(
     check_latent_clusters = kw.pop("check_latent_clusters", "auto")
 
     # Optional PCA-BE tuning parameters
+    joint_fisher = kw.pop("joint_fisher", False)
+    if not isinstance(joint_fisher, (bool, np.bool_)):
+        raise TypeError("joint_fisher must be a bool")
+    min_df_perp = kw.pop("min_df_perp", 20)
     max_k = kw.pop("max_k", 15)
     n_perm = kw.pop("n_perm", 25)
     alpha = kw.pop("alpha", 0.05)
@@ -1311,6 +1599,7 @@ def run_de_cross_fitted_pcabe(
             unorthogonalize=unorthogonalize,
             min_var_frac=min_var_frac,
             cross_fitted=True,
+            min_df_perp=min_df_perp,
             n_gene_folds=K_folds,
             stratify_by_abundance=stratify_by_abundance,
         )
@@ -1320,6 +1609,21 @@ def run_de_cross_fitted_pcabe(
         return info
 
     pca_info = _fit_cross_fitted_pca_for_design(X_base, c_base)
+    if pca_info["guard_triggered"]:
+        # Delegate the entire unadjusted fit, including its iteration budget,
+        # untestable masks, EB defaults, and finalisation.
+        from .pipeline import run_de
+        options = dict(run_de_kwargs)
+        for option in ("joint_fisher", "max_k", "n_perm", "alpha", "vif_max",
+                       "min_var_frac", "stratify_by_abundance", "add_pca_be"):
+            options.pop(option, None)
+        result = run_de(counts, X, c_base, **options)
+        result["pca_be"] = pca_info
+        return result
+    pca_info["joint_fisher_folds"] = [
+        bool(joint_fisher and va is not None)
+        for va in pca_info.get("fold_V_alpha", [None] * K_folds)
+    ]
     full_fold_ids = np.asarray(pca_info["gene_fold_ids"], dtype=np.int64)
 
     k_cons = int(pca_info["k_selected"])
@@ -1380,9 +1684,10 @@ def run_de_cross_fitted_pcabe(
         X_des: np.ndarray,
         c_des: np.ndarray,
         fold_ids_cur: np.ndarray,
-        fold_pcs_cur: list[np.ndarray],
+        info: dict[str, object],
         clusters_cur: np.ndarray | None,
     ):
+        fold_pcs_cur = info["fold_pcs"]
         # When every fold selects zero PCs, all folds share identical design X_des:
         # run one pooled fit so zero-PC cross-fitted DE is exact and seed-invariant.
         if all(int(np.asarray(z).shape[1]) == 0 for z in fold_pcs_cur):
@@ -1444,9 +1749,13 @@ def run_de_cross_fitted_pcabe(
             fit_slices.append((idx_inv, X_des, c_des, False))
 
         for idx_s, X_s, c_s, is_valid_fold in fit_slices:
+            va = None
+            if joint_fisher and is_valid_fold:
+                va = info["fold_V_alpha"][fold_ids_cur[idx_s[0]]]
             off_s = off[idx_s] if off.ndim == 2 else off
             fit_s = fit_huber_nb_glm(
                 counts=Y[idx_s],
+                return_fitted=va is not None,
                 X=X_s,
                 log_offset=off_s,
                 contrast=c_s,
@@ -1463,6 +1772,8 @@ def run_de_cross_fitted_pcabe(
                 fast_moments=fast_moments,
                 backend=backend,
             )
+            if va is not None:
+                _adjust_joint_fit(fit_s, Y[idx_s], X_des, c_des, X_s[:, F_base:], va)
             sc_s, gs_s = scale_propagate_from_fit(
                 fit_s, Y[idx_s], X_s, c_s, gamma_scale, mu_scale_shift, lfc_threshold, n_threads
             )
@@ -1520,7 +1831,7 @@ def run_de_cross_fitted_pcabe(
         return m_fit, m_sc, gamma_star_m
 
     merged_fit, sc_merged, gamma_star = _fit_merged_folds(
-        X_base, c_base, full_fold_ids, list(pca_info["fold_pcs"]), clusters
+        X_base, c_base, full_fold_ids, pca_info, clusters
     )
     lfc_raw = merged_fit["lfc_log2"]
     lfc_adj = sc_merged["lfc_adjusted_log2"]
@@ -1580,7 +1891,7 @@ def run_de_cross_fitted_pcabe(
                 xc,
                 cc,
                 np.asarray(pca_p["gene_fold_ids"], dtype=np.int64),
-                list(pca_p["fold_pcs"]),
+                pca_p,
                 clusters,
             )
             return fit_p

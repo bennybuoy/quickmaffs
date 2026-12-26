@@ -37,8 +37,8 @@ QuickMAFFS Upgrades
          Smyth-Phipson EB moderation + ``G_eff/G``-tempered paired-pole Hodge ``V_gauge``.
        - Component 3 (``p_rare``): Identifiable rare-niche micro-strata protected by a
          strict donor-CR2 identifiability guard (``n_pres >= max(p + 2, 4)`` and
-         ``df_eff >= min_stratum_df``, default ``1.5``), eliminating small-donor
-         micro-stratum p-value blowups on clinical cohorts.
+         ``df_bm >= min_stratum_df``, default ``1.5``). Continuous candidates
+         must also pass a donor-replicated two-Gaussian BIC gate.
   3. **Safe Modal-Ambiguity Guard**: contrast-space Stage B refinement detects
      near-50% bimodal compositional storms and fails safe via inflated ``V_gauge`` /
      ``recommended_gamma_scale`` instead of inverting the genome.
@@ -61,10 +61,10 @@ import warnings
 import numpy as np
 
 from .._identifiers import _validate_fit_params, factor_ids, id_key
-from ..huber_nb import fit_huber_nb_glm, smyth_eb_parameters
+from ..huber_nb import smyth_eb_parameters
+from .._special import t_sf_two_sided
 from ..inference import bh_adjust
 from ..scale import (
-    _pure_student_sf_pos,
     scale_propagated_pvalues,
     scale_robustness_breakpoint,
 )
@@ -891,6 +891,7 @@ def within_donor_tangent_debias(
     K: int,
     *,
     m_int: float = 4.0,
+    kappa_amp: float = 1.0,
     chunk_cells: int = 16384,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Zero-SciPy, chunk-safe, zero-donor-df within-donor local-PCA tangent debiasing.
@@ -1057,7 +1058,7 @@ def within_donor_tangent_debias(
         Ck = C_out[k]
         rate_pool_k = Ck[pres_idx].sum(axis=0) / max(float(L_d_k[pres_idx].sum()), 1e-12)
         var_per_ell = np.maximum(
-            rate_pool_k * (1.0 + psi_kg[k] * info["mean_ell_k"] * rate_pool_k), 1e-12
+            rate_pool_k * (kappa_amp + psi_kg[k] * info["mean_ell_k"] * rate_pool_k), 1e-12
         )
         q_slope = np.maximum(np.sum(slope_rg * S_zy, axis=0), 0.0)
         chi2_slope = q_slope / var_per_ell
@@ -1149,6 +1150,164 @@ def interpolate_cell_isoclines(
 # =============================================================================
 
 
+def _amplification(C, Q, CYe, ell, donor_idx, detected, singletons):
+    """Low-occupancy Fano estimate from streamed first and second moments.
+
+    Inspired by Isocline 0.7 (MIT). Weight by non-detection probability,
+    after removing variation explained by cell library size.
+    """
+    positive = ell > 0
+    n = int(positive.sum())
+    keep = (detected >= 5) & (detected < n)
+    if keep.sum() < 10 or np.bincount(donor_idx[positive]).max() <= 1:
+        return 1.
+    total, squares, cross = (a.sum(axis=(0, 1))[keep] for a in (C, Q, CYe))
+    depth = ell.sum()
+    rate = total / depth
+    residual = squares - 2 * rate * cross + rate**2 * (ell @ ell)
+    fano = residual / total
+    weights = (1. - detected[keep] / n)**4
+    order = np.argsort(fano)
+    cumulative = np.cumsum(weights[order])
+    excess = max(0., float(fano[order[np.searchsorted(cumulative, cumulative[-1]/2)]]) - 1.)
+    # A large read gain should also deplete single-read detections.
+    # For Poisson molecules, P(Y=1) = -P(Y=0) log P(Y=0).
+    # Attenuate biological excess using the deficit relative to that
+    # prediction, continuously and conservatively near the UMI limit.
+    zero = 1. - detected[keep] / n
+    expected = -zero * np.log(zero)
+    ratio = (weights @ singletons[keep]) / (n * (weights @ expected))
+    return 1. + excess * max(0., 1. - ratio)**4
+
+
+def _replicated_niches(z, strata, donors, eligible):
+    """Compare adjacent components along their centroid axis at each single-linkage merge.
+
+    Isocline 0.7 (MIT) inspired donor-deletion BIC. Hold mixture parameters
+    fixed and remove the strongest donor's log likelihood gain. Require an
+    actual density valley so a split through a single broad mode cannot win
+    on skew alone. No condition labels enter the comparison.
+    """
+    passed = np.zeros_like(eligible)
+    if eligible.size < 2 or not z.shape[1]:
+        return passed
+    members = [np.flatnonzero(strata == k) for k in range(len(eligible))]
+    # An island can contain several landmarks. Test the separation again
+    # when the island first joins the main trajectory.
+    centres = np.array([z[idx].mean(axis=0) for idx in members])
+    left, right = np.triu_indices(len(members), 1)
+    distances = np.sum((centres[left] - centres[right])**2, axis=1)
+    component = np.arange(len(members))
+    for edge in np.argsort(distances, kind="stable"):
+        a, b = component[left[edge]], component[right[edge]]
+        if a == b:
+            continue
+        ca, cb = np.flatnonzero(component == a), np.flatnonzero(component == b)
+        component[cb] = a
+        ia = np.concatenate([members[i] for i in ca])
+        ib = np.concatenate([members[i] for i in cb])
+        if min(ia.size, ib.size) < 2 or any(np.unique(donors[i]).size < 2 for i in (ia, ib)):
+            continue
+        origin = z[ia].mean(axis=0)
+        axis = z[ib].mean(axis=0) - origin
+        length2 = float(axis @ axis)
+        if length2 <= 0:
+            continue
+        idx = np.r_[ia, ib]
+        x = (z[idx] - origin) @ (axis / length2)
+        m = ia.size
+        var = max(float(x.var()), 1e-15)
+        parts = []
+        for group in (x[:m], x[m:]):
+            v = max(float(group.var()), var * 1e-6)
+            points = np.r_[x, 0., .5, 1.]
+            parts.append(np.log(group.size / x.size) - .5 * (np.log(v) + (points - group.mean())**2 / v))
+        mixture = np.logaddexp(*parts)
+        if mixture[-2] >= min(mixture[-1], mixture[-3]):
+            continue
+        # A fitted two-Gaussian valley can be an artefact of cutting a
+        # continuous trajectory in two. Require a matching empirical dip
+        # with the one-dimensional Scott bandwidth.
+        bandwidth = np.sqrt(var) * len(x)**(-.2)
+        density = [np.exp(-.5*((x-t)/bandwidth)**2).sum() for t in (0., .5, 1.)]
+        if density[1] >= min(density[0], density[2]):
+            continue
+        gain = mixture[:-3] + .5 * (np.log(var) + (x - x.mean())**2 / var)
+        _, codes = np.unique(donors[idx], return_inverse=True)
+        contributions = np.bincount(codes, weights=gain)
+        retained = contributions.sum() - contributions.max()
+        if 2 * retained > (2 + z.shape[1]) * np.log(x.size):
+            if ia.size <= ib.size:
+                passed[ca] = True
+            if ib.size <= ia.size:
+                passed[cb] = True
+    return passed & eligible
+
+
+def _dispersion_companion(reader, donors, X, contrast, ell, amp, n_threads, use_native,
+                          gene_names=None, donor_names=None):
+    """Marginal cell dispersion with donor CR2. Tile genes, then adjust once."""
+    from ..dispersion_test import test_differential_dispersion
+    from ..exact_inference import DonorEvidence
+    from ..huber_nb import _infer_discrete_contrast_groups
+
+    labels = _infer_discrete_contrast_groups(X, contrast, min_per_group=2)
+    if labels is None or np.unique(labels).size != 2:
+        raise ValueError("test_dispersion requires two identifiable arms with replicated donors")
+    # Orient the comparison by the estimable contrast, independent of coding.
+    direction, _ = _contrast_gauge_direction(X, contrast)
+    if direction[labels == 1].mean() < direction[labels == 0].mean():
+        labels = 1 - labels
+    positive = ell > 0
+    d = donors[positive]
+    groups = labels[d]
+    n, g = reader.shape
+    # Centre exposure within arm so a global mean shift cannot act as a
+    # differential sequencing-depth offset. Do not use tiny gene tiles for normalisation.
+    depth = ell[positive].copy()
+    for arm in (0, 1):
+        mask = groups == arm
+        if np.unique(d[mask]).size < 2:
+            raise ValueError("Dispersion needs two positive-depth donors per arm")
+        depth[mask] /= depth[mask].mean()
+    width = max(1, (2**21) // n)
+    pieces = []
+    ev_pieces = []
+    for start in range(0, g, width):
+        end = min(g, start + width)
+        tile = np.zeros((end-start, n))
+        for s, e, ch, sparse in reader.iter_cell_chunks():
+            if sparse:
+                ch = _canonicalize_csr_if_needed(ch)
+                cols = ch.indices[:int(ch.indptr[e-s])]
+                take = np.flatnonzero((cols >= start) & (cols < end))
+                rows = np.searchsorted(ch.indptr, take, side="right") - 1
+                tile[cols[take]-start, s+rows] = ch.data[take]
+            else:
+                tile[:, s:e] = ch[:, start:end].T
+        fids_tile = None if gene_names is None else gene_names[start:end]
+        part = test_differential_dispersion(
+            tile[:, positive] / amp, X[d], groups, clusters=d if n > len(X) else None,
+            size_factors=depth, use_sample_weights=False, n_threads=n_threads,
+            backend="auto" if use_native else "python", return_evidence=True,
+            feature_ids=fids_tile, donor_ids=donor_names)
+        ev_pieces.append(part.pop("donor_evidence"))
+        pieces.append(part)
+    out = {key: np.concatenate([part[key] for part in pieces]) for key in pieces[0]}
+    out["q_disp"] = bh_adjust(out["p_disp"])
+    ev0 = ev_pieces[0]
+    disp_ev = DonorEvidence(
+        donor_ids=ev0.donor_ids,
+        orth_scores=np.concatenate([e.orth_scores for e in ev_pieces], axis=1),
+        feature_ids=tuple(f for e in ev_pieces for f in e.feature_ids),
+        n_obs=ev0.n_obs,
+        arm_labels=ev0.arm_labels,
+        design_type=ev0.design_type,
+        modality="manifold_dispersion",
+    )
+    return {"dispersion": out, "dispersion_evidence": disp_ev, "p_disp": out["p_disp"], "q_disp": out["q_disp"]}
+
+
 def _compute_strata_sufficient_stats(
     reader: _CellMatrixReader,
     donor_idx: np.ndarray,
@@ -1181,6 +1340,7 @@ def _compute_strata_sufficient_stats(
         return {
             "C": C,
             "L": L,
+            "kappa_amp": 1.,
             "kappa": np.ones((1, D), dtype=np.float64),
             "rho": np.ones((1, D), dtype=np.float64),
             "psi_cell": np.zeros((1, G), dtype=np.float64),
@@ -1189,6 +1349,8 @@ def _compute_strata_sufficient_stats(
         }
 
     KD = K * D
+    detected = np.zeros(G, dtype=np.int64)
+    singletons = np.zeros_like(detected)
     out_state: dict[str, np.ndarray] | None = None
     C_dense: np.ndarray | None = None
     Q_dense: np.ndarray | None = None
@@ -1204,6 +1366,9 @@ def _compute_strata_sufficient_stats(
         if is_sp:
             assert isinstance(ch, _SimpleCSR)
             ch_can = _canonicalize_csr_if_needed(ch)
+            nnz = int(ch_can.indptr[n_ch])
+            singletons += np.bincount(ch_can.indices[:nnz][ch_can.data[:nnz] == 1], minlength=G)
+            detected += np.bincount(ch_can.indices[:nnz][ch_can.data[:nnz] > 0], minlength=G)
             ell_c = _csr_row_sums_f64(ch_can.indptr, ch_can.data, n_ch)
             ell[s:e] = ell_c
             if out_state is None and C_dense is not None:
@@ -1249,6 +1414,8 @@ def _compute_strata_sufficient_stats(
             )
         else:
             dense_c = np.asarray(ch, dtype=np.float64)
+            singletons += np.count_nonzero(dense_c == 1, axis=0)
+            detected += np.count_nonzero(dense_c, axis=0)
             ell_c = dense_c.sum(axis=1)
             ell[s:e] = ell_c
             if out_state is not None:
@@ -1317,6 +1484,8 @@ def _compute_strata_sufficient_stats(
         T3 = np.zeros((K, D), dtype=np.float64)
         cnt = np.zeros((K, D), dtype=np.int64)
 
+    amp = _amplification(C, Q, CYe, ell, donor_idx, detected, singletons)
+    # Counts and exposures are divided by amp after the tangent pass.
     kappa = np.ones((K, D), dtype=np.float64)
     rho = np.where(L > 0.0, S2 / np.maximum(L * L, 1e-30), 1.0)
 
@@ -1332,7 +1501,7 @@ def _compute_strata_sufficient_stats(
             ss_res = Q[k, d] - 2.0 * lam * CYe[k, d] + (lam * lam) * S2d
             c_pois = max(Ld - S2d / Ld, 0.0)
             c_psi = max(S2d - 2.0 * T3d / Ld + rd * S2d, 0.0)
-            num_psi[k] += ss_res - lam * c_pois
+            num_psi[k] += ss_res - amp * lam * c_pois
             den_psi[k] += (lam * lam) * c_psi
 
     # Release large intermediate accumulators Q and CYe promptly
@@ -1345,7 +1514,7 @@ def _compute_strata_sufficient_stats(
         expr = tot_g > 0.0
         n_expr = int(np.sum(expr))
         if n_expr > 20 and bool(np.any(psi_raw[k, expr] > 0.0)):
-            lg = np.log1p(tot_g[expr])
+            lg = np.log1p(tot_g[expr] / amp)
             p_m = psi_raw[k, expr]
             n_bins = min(10, max(2, int(math.sqrt(n_expr) / 5.0)))
             qs = np.quantile(lg, np.linspace(0.0, 1.0, n_bins + 1))
@@ -1354,7 +1523,7 @@ def _compute_strata_sufficient_stats(
                 mb = (lg >= qs[b]) & (lg <= qs[b + 1] + 1e-12)
                 if np.any(mb):
                     prior_m[mb] = float(np.median(p_m[mb]))
-            med_tot = max(float(np.median(tot_g[expr])), 10.0)
+            med_tot = max(float(np.median(tot_g[expr])), 10.0 * amp)
             w_g = tot_g[expr] / (tot_g[expr] + med_tot)
             psi_cell[k, expr] = np.clip(w_g * p_m + (1.0 - w_g) * prior_m, 0.0, 20.0)
         else:
@@ -1363,6 +1532,7 @@ def _compute_strata_sufficient_stats(
     return {
         "C": C,
         "L": L,
+        "kappa_amp": amp,
         "kappa": kappa,
         "rho": rho,
         "psi_cell": psi_cell,
@@ -1533,9 +1703,10 @@ def _compute_donor_bm_df_and_vgauge(
     Xa: np.ndarray,
     W_dg: np.ndarray,
     contrast: np.ndarray,
-    Sigma_gamma_temp: np.ndarray,
+    Sigma_gamma_temp: np.ndarray | None,
     *,
     compute_vgauge: bool = True,
+    donor_variance: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Compute exact unmoderated donor Bell-McCaffrey df_bm (<= n_inf - p) and Hodge V_gauge.
 
@@ -1575,14 +1746,15 @@ def _compute_donor_bm_df_and_vgauge(
     Sinv = np.einsum("gik,gk,gjk->gij", evecs, inv_ev, evecs)
 
     # Exact delta-method Hodge V_gauge_g = a_g^T Sigma_gamma_temp a_g
-    if compute_vgauge and bool(np.any(Sigma_gamma_temp > 0.0)):
+    if compute_vgauge and (donor_variance is not None or Sigma_gamma_temp is not None):
         v_q = np.einsum("gij,j->gi", Sinv, c_q)
         a_g = (v_q @ Q.T) * W_gd
-        V_g = np.where(
-            full_rank,
-            np.maximum(np.einsum("gd,de,ge->g", a_g, Sigma_gamma_temp, a_g), 0.0),
-            0.0,
-        )
+        if donor_variance is None:
+            variance = np.einsum("gd,de,ge->g", a_g, Sigma_gamma_temp, a_g)
+        else:
+            centred = a_g - a_g.mean(axis=1, keepdims=True)
+            variance = (centred**2) @ donor_variance
+        V_g = np.where(full_rank, np.maximum(variance, 0.), 0.)
     else:
         V_g = np.zeros(Ge, dtype=np.float64)
 
@@ -1634,7 +1806,13 @@ def _compute_hodge_v_gauge(
     return V_g
 
 
-def _fit_donor_atom_cr2(
+def _fit_donor_atom_cr2(*args, **kwargs):
+    from ..hodge_gauge import _run_panels
+    return _run_panels([_donor_steps(*args, **kwargs)], kwargs.get("n_threads", 0),
+                       kwargs.get("use_native", True))[0]
+
+
+def _donor_steps(
     C_dg: np.ndarray,
     L_d: np.ndarray,
     kappa_d: np.ndarray,
@@ -1656,7 +1834,7 @@ def _fit_donor_atom_cr2(
     """Fit QuickMAFFS native Huberized NB + Bell-McCaffrey CR2 + Safe Pairwise-Hodge atom."""
     from ..hodge_gauge import (
         asymmetric_ash_shrink,
-        pairwise_hodge_gauge,
+        _hodge_steps,
         safe_contrast_mode_refinement,
         signal_free_kurtosis_and_geff,
     )
@@ -1707,18 +1885,16 @@ def _fit_donor_atom_cr2(
         return _empty()
 
     gamma_a = np.zeros(Da, dtype=np.float64)
-    Sigma_a = np.zeros((Da, Da), dtype=np.float64)
     pair_pi0_med = 1.0
     pair_asym_med = 0.0
 
     if use_hodge and Da >= 2:
         tau2_0 = _fit_smooth_dispersion_trend(Ca, La, ka, ra, psi_g, np.zeros(Da, dtype=np.float64), Xa)
         phi_0 = tau2_0[None, :] + ra[:, None] * psi_g[None, :]
-        hodge = pairwise_hodge_gauge(
-            Ca, La, ka, phi_0, geff_ratio=1.0, n_threads=n_threads, use_native=use_native
+        hodge = yield from _hodge_steps(
+            Ca, La, ka, phi_0, geff_ratio=1.0
         )
         gamma_a = np.asarray(hodge["gamma"], dtype=np.float64)
-        Sigma_a = np.asarray(hodge["Sigma_gamma"], dtype=np.float64)
         pair_pi0_med = float(hodge.get("pair_pi0_median", 1.0))
         pair_asym_med = float(hodge.get("pair_asym_median", 0.0))
 
@@ -1730,7 +1906,7 @@ def _fit_donor_atom_cr2(
     Y_gn = np.ascontiguousarray(Ca_e.T, dtype=np.float64)
     fit_backend = "auto" if use_native else "python"
 
-    fit = fit_huber_nb_glm(
+    fit = yield "fit", dict(
         counts=Y_gn,
         X=Xa,
         log_offset=log_off,
@@ -1749,7 +1925,6 @@ def _fit_donor_atom_cr2(
     res_work = (Ca_e - mu_dg) / mu_dg
     W_dg = mu_dg / np.maximum(ka[:, None] + phi_dg * mu_dg, 1e-12)
     kappa4_donor, geff_ratio = signal_free_kurtosis_and_geff(res_work, W_dg, Xa)
-    Sigma_a_temp = Sigma_a / max(geff_ratio, 1e-4)
 
     # Stage B Safe Contrast-Mode Refinement with Modal-Ambiguity Guard
     modal_ambiguous = False
@@ -1771,6 +1946,7 @@ def _fit_donor_atom_cr2(
                 se_for_b,
                 geff_ratio,
                 x1_span=x1_span,
+                use_native=use_native,
                 pair_pi0_median=pair_pi0_med,
             )
             modal_ambiguous = bool(sb.get("modal_ambiguous", False))
@@ -1785,7 +1961,7 @@ def _fit_donor_atom_cr2(
                 eff_La = np.maximum(La * np.exp(gamma_a), 1e-12)
                 log_off = np.log(eff_La)
                 log_off -= float(np.mean(log_off))
-                fit = fit_huber_nb_glm(
+                fit = yield "fit", dict(
                     counts=Y_gn,
                     X=Xa,
                     log_offset=log_off,
@@ -1803,7 +1979,6 @@ def _fit_donor_atom_cr2(
                 res_work = (Ca_e - mu_dg) / mu_dg
                 W_dg = mu_dg / np.maximum(ka[:, None] + phi_dg * mu_dg, 1e-12)
                 kappa4_donor, geff_ratio = signal_free_kurtosis_and_geff(res_work, W_dg, Xa)
-                Sigma_a_temp = Sigma_a / max(geff_ratio, 1e-4)
 
             # Single-target variance rule (zero within-mode double-counting):
             # when unambiguous, merge V_B_safe directly via max(V_A, V_B_safe);
@@ -1824,7 +1999,8 @@ def _fit_donor_atom_cr2(
     se_null_e = np.divide(np.abs(lfc_e), np.abs(t_raw_e), out=se_wald_e.copy(), where=use_prof)
 
     df_bm_e, V_A_nat = _compute_donor_bm_df_and_vgauge(
-        Xa, W_dg, contrast, Sigma_a_temp, compute_vgauge=use_hodge
+        Xa, W_dg, contrast, None, compute_vgauge=use_hodge,
+        donor_variance=hodge["_v_donor"] / max(geff_ratio, 1e-4) if use_hodge else None,
     )
     V_gauge_nat = np.maximum(V_A_nat, extra_var_nat) if extra_var_nat > 0.0 else V_A_nat
     se_gauge_log2 = np.sqrt(np.maximum(V_gauge_nat, 0.0)) * _INV_LN2
@@ -1836,7 +2012,7 @@ def _fit_donor_atom_cr2(
         t_comb_e = np.where(testable_e & (se_comb_e > 0.0), lfc_e / np.maximum(se_comb_e, 1e-30), 0.0)
         p_comb_e = np.where(
             testable_e,
-            np.clip(2.0 * _pure_student_sf_pos(np.abs(t_comb_e), np.maximum(df_e, 0.5)), 0.0, 1.0),
+            np.clip(t_sf_two_sided(np.abs(t_comb_e), np.maximum(df_e, 0.5), n_threads=n_threads, use_native=use_native), 0.0, 1.0),
             1.0,
         )
     else:
@@ -1859,7 +2035,7 @@ def _fit_donor_atom_cr2(
         t_modal_e = np.where(testable_e & (se_modal_null_e > 0.0), lfc_e / np.maximum(se_modal_null_e, 1e-30), 0.0)
         p_modal_e = np.where(
             testable_e,
-            np.clip(2.0 * _pure_student_sf_pos(np.abs(t_modal_e), np.maximum(df_e, 0.5)), 0.0, 1.0),
+            np.clip(t_sf_two_sided(np.abs(t_modal_e), np.maximum(df_e, 0.5), n_threads=n_threads, use_native=use_native), 0.0, 1.0),
             1.0,
         )
         gamma_modal_rep = math.sqrt(v_modal_target) * _INV_LN2
@@ -1894,9 +2070,10 @@ def _fit_donor_atom_cr2(
         p_scale_e = p_comb_e.copy()
         se_tot_e = se_disp_e.copy()
 
-    gstar_e = scale_robustness_breakpoint(
+    # Only the global result exports a robustness breakpoint.
+    gstar_e = (scale_robustness_breakpoint(
         lfc_e, se_comb_e, df=np.maximum(df_e, 0.5), n_threads=n_threads
-    )
+    ) if run_shrink else np.zeros_like(lfc_e))
     gstar_e = np.where(testable_e, np.nan_to_num(gstar_e, nan=0.0), 0.0)
 
     if run_shrink:
@@ -1967,7 +2144,13 @@ def _fit_donor_atom_cr2(
     }
 
 
-def _fit_paired_smooth_mode_cr2(
+def _fit_paired_smooth_mode_cr2(*args, **kwargs):
+    from ..hodge_gauge import _run_panels
+    return _run_panels([_paired_steps(*args, **kwargs)], kwargs.get("n_threads", 0),
+                       kwargs.get("use_native", True))[0]
+
+
+def _paired_steps(
     Cn: np.ndarray,
     Cp: np.ndarray,
     Ln: np.ndarray,
@@ -1989,7 +2172,7 @@ def _fit_paired_smooth_mode_cr2(
 ) -> dict[str, np.ndarray]:
     """Component 2: Block-Schur Paired 2-Pole Huber-Firth CR2 + Upward-Safe Smyth EB + Paired Hodge."""
     from ..hodge_gauge import (
-        pairwise_hodge_gauge,
+        _hodge_steps,
         safe_contrast_mode_refinement,
         signal_free_kurtosis_and_geff,
     )
@@ -2040,16 +2223,14 @@ def _fit_paired_smooth_mode_cr2(
         r_2d = np.concatenate([rnb, rpb])
         psi_2d = 0.5 * (psin + psip)
         phi_2d_full = np.full((2 * Db, G), tau2_init, dtype=np.float64) + r_2d[:, None] * psi_2d[None, :]
-        h2d = pairwise_hodge_gauge(
-            C_2d, L_2d, k_2d, phi_2d_full, geff_ratio=1.0, n_threads=n_threads, use_native=use_native
+        h2d = yield from _hodge_steps(
+            C_2d, L_2d, k_2d, phi_2d_full, geff_ratio=1.0
         )
         gamma_2d = np.asarray(h2d["gamma"], dtype=np.float64)
-        Sigma_2d = np.asarray(h2d["Sigma_gamma"], dtype=np.float64)
         pair_pi0_2d = float(h2d.get("pair_pi0_median", 1.0))
         Lnb_eff = np.maximum(Lnb * np.exp(gamma_2d[:Db]), 1e-12)
         Lpb_eff = np.maximum(Lpb * np.exp(gamma_2d[Db:]), 1e-12)
     else:
-        Sigma_2d = np.zeros((2 * Db, 2 * Db), dtype=np.float64)
         pair_pi0_2d = 1.0
         Lnb_eff = Lnb.copy()
         Lpb_eff = Lpb.copy()
@@ -2128,35 +2309,35 @@ def _fit_paired_smooth_mode_cr2(
     nu_g = np.where(testable_e, np.clip(df_bm_raw, 1.0, float(max(Db - p, 1))), 1.0)
 
     # Signal-free paired residual kurtosis & G_eff co-expression tempering (testable genes only)
-    _, geff_p = signal_free_kurtosis_and_geff(res_pair_e[:, testable_e], w_pair_e[:, testable_e], Xb)
+    kurtosis, geff_p = signal_free_kurtosis_and_geff(res_pair_e[:, testable_e], w_pair_e[:, testable_e], Xb)
 
-    # Upward-safe Smyth-Phipson EB moderation on r_g = v_cr2 / v_model:
-    # lam_g = min(d0, nu_g, 50), v_eb = max(v_cr2, (nu_g*v_cr2 + lam_g*r0*v_model)/(nu_g + lam_g)),
-    # keeping exact donor Bell-McCaffrey df = nu_g (never inflating df above df_bm).
+    # Isocline 0.7 (MIT) inspired post-EB ordering. Learn the prior with
+    # unmodified donor information. Only the posterior sees heavy tails.
+    df_count = nu_g
+    df_sample = np.maximum(df_count / (1. + .5 * kurtosis), .5)
+    df_total = df_sample
     ratio_sm = np.where(testable_e, np.clip(v_cr2_e / v_model_e, 1e-4, 1e4), 1.0)
     eb_valid = testable_e & (tot_e >= 5.0)
     if int(np.sum(eb_valid)) >= 10:
-        d0_raw, prior_ratio, _ = smyth_eb_parameters(ratio_sm[eb_valid], nu_g[eb_valid], 0.01, 100.0)
+        d0_raw, prior_ratio, _ = smyth_eb_parameters(ratio_sm[eb_valid], df_count[eb_valid], 0.01, 100.0)
         lam_g = np.minimum(np.minimum(float(d0_raw), nu_g), 50.0)
         v_prior = prior_ratio * v_model_e
-        v_post = (nu_g * v_cr2_e + lam_g * v_prior) / np.maximum(nu_g + lam_g, 1e-12)
+        posterior_df = df_sample + lam_g
+        v_post = (df_sample * v_cr2_e + lam_g * v_prior) / posterior_df
+        # Retain the raw BM ceiling and never lower sandwich variance.
+        df_total = np.minimum(df_count, posterior_df)
         v_eb = np.maximum(v_cr2_e, v_post)
     else:
         v_eb = v_cr2_e
-    df_total = nu_g
 
     # Single-tempered paired-pole Hodge gauge covariance:
     # J = -c^T S^{-1} X^T W [-I, I], v_gauge = J (Sigma_naive / rho) J^T (zero double-tempering)
-    if use_hodge and bool(np.any(Sigma_2d > 0.0)):
-        S_diff = (
-            Sigma_2d[Db:, Db:]
-            + Sigma_2d[:Db, :Db]
-            - Sigma_2d[Db:, :Db]
-            - Sigma_2d[:Db, Db:]
-        ) / max(geff_p, 1e-4)
+    if use_hodge:
+        # Differencing the two poles cancels the common centring projection.
+        v_pair = h2d["_v_donor"].reshape(2, Db).sum(axis=0) / max(geff_p, 1e-4)
         c_Sinv = np.einsum("i,gij->gj", contrast, Sinv_e)
         a_p = (c_Sinv @ Xb.T) * w_pair_e.T
-        V_gauge_p = np.maximum(np.einsum("gd,de,ge->g", a_p, S_diff, a_p), 0.0)
+        V_gauge_p = np.maximum((a_p**2) @ v_pair, 0.0)
     else:
         V_gauge_p = np.zeros(Ge, dtype=np.float64)
 
@@ -2170,6 +2351,7 @@ def _fit_paired_smooth_mode_cr2(
                 np.where(testable_e, se_nat_p, np.nan),
                 geff_p,
                 x1_span=x1_span_p,
+                use_native=use_native,
                 pair_pi0_median=pair_pi0_2d,
             )
             if bool(sb_p.get("modal_ambiguous", False)):
@@ -2180,7 +2362,7 @@ def _fit_paired_smooth_mode_cr2(
     v_tot = np.maximum(v_eb + V_gauge_p, 1e-30)
     t_abs = np.where(testable_e, np.abs(est_e) / np.sqrt(v_tot), 0.0)
     keep_e = testable_e & np.isfinite(t_abs) & (nu_g >= float(min_mode_df))
-    p_e = np.where(keep_e, np.clip(2.0 * _pure_student_sf_pos(t_abs, df_total), 0.0, 1.0), 1.0)
+    p_e = np.where(keep_e, np.clip(t_sf_two_sided(t_abs, df_total, n_threads=n_threads, use_native=use_native), 0.0, 1.0), 1.0)
 
     out_p = np.ones(G, dtype=np.float64)
     out_s = np.zeros(G, dtype=np.float64)
@@ -2314,6 +2496,7 @@ def run_manifold_de(
     c_huber: float = 2.5,
     use_sample_weights: bool = False,
     use_hodge: bool = True,
+    test_dispersion: bool = False,
     min_stratum_df: float = 1.5,
     n_threads: int = 0,
     use_native: bool = True,
@@ -2349,11 +2532,25 @@ def run_manifold_de(
         Huber residual clipping constant (default ``2.5``).
     use_hodge
         Enable Safe Two-Stage Pairwise-Hodge compositional alignment and ``V_gauge`` propagation.
+    test_dispersion
+        Return marginal cell-level p_disp, q_disp and dispersion details for a
+        two-arm design. Donors are clusters. State composition can affect this
+        separate test, which does not enter the mean omnibus.
     min_stratum_df
         Minimum Bell-McCaffrey effective df for Component 3 rare-niche micro-strata
         (default ``1.5``; any gene/stratum below this threshold is masked to ``p = 1.0``).
+
+    Notes
+    -----
+    ``diagnostics["kappa_amp"]`` is the estimated read amplification factor.
+    A value of one leaves counts unchanged. For continuous embeddings,
+    ``rare_niche_mask`` marks donor-replicated components eligible for the
+    rare test. Other identifiable strata still contribute local estimates
+    for ``cell_isoclines``. User-specified strata bypass the mixture screen.
+    Enabling dispersion requires two replicated arms and rereads the cell
+    matrix in gene blocks. Use ``q_disp`` for its separate family of tests.
     """
-    from ..hodge_gauge import asymmetric_ash_shrink
+    from ..hodge_gauge import asymmetric_ash_shrink, _run_panels
     from ..manifold_backend import has_manifold_native
 
     t0 = time.perf_counter()
@@ -2424,6 +2621,9 @@ def run_manifold_de(
             n_threads=n_threads,
             use_native=use_native,
         )
+        amp = st0["kappa_amp"]
+        st0["C"] /= amp
+        st0["L"] /= amp
         res_glob = _fit_donor_atom_cr2(
             st0["C"][0],
             st0["L"][0],
@@ -2454,6 +2654,9 @@ def run_manifold_de(
             raise ValueError("Cell-level isoclines require manifold or discrete strata mode (N > D).")
 
         return {
+            **(_dispersion_companion(reader, donor_idx, X_donor, c_vec, st0["ell"], amp,
+                                     n_threads, use_native, gene_names=gene_names,
+                                     donor_names=[str(u) for u in uniq_donors]) if test_dispersion else {}),
             "gene_ids": gene_names,
             "obs_ids": obs_names,
             "donor_ids_unique": [str(u) for u in uniq_donors],
@@ -2488,6 +2691,7 @@ def run_manifold_de(
             "diagnostics": {
                 "mode": mode_name,
                 "basis_used": "none",
+                "kappa_amp": amp,
                 "reference_measure_mode": "global_single_stratum",
                 "max_missing_stratum_weight": 0.0,
                 "n_cells": int(N),
@@ -2607,8 +2811,14 @@ def run_manifold_de(
         D,
         K,
         m_int=float(mf["m_int"]),
+        kappa_amp=st_all["kappa_amp"],
         chunk_cells=chunk_cells,
     )
+
+    # Convert once to molecule equivalents for Hodge, NB and paired poles.
+    amp = st_all["kappa_amp"]
+    C_kdg /= amp
+    L_kd /= amp
 
     # Step 3: Design-blind shared reference stratum measure pi_k
     L_tot_d = np.maximum(L_kd.sum(axis=0), 1e-12)
@@ -2672,11 +2882,8 @@ def run_manifold_de(
             use_native=use_native,
         )
         C_g, L_g, k_g, r_g, psi_g = (
-            st0["C"][0],
-            st0["L"][0],
-            st0["kappa"][0],
-            st0["rho"][0],
-            st0["psi_cell"][0],
+            st0["C"][0] / amp, st0["L"][0] / amp, st0["kappa"][0],
+            st0["rho"][0], st0["psi_cell"][0],
         )
 
     res_glob = _fit_donor_atom_cr2(
@@ -2724,7 +2931,9 @@ def run_manifold_de(
             pi_s = pi_k[std_strata]
             pi_s = pi_s / float(pi_s.sum())
             Phi_raw = evecs_c[:, 1 : 1 + R_s] / np.sqrt(dc)[:, None]
-            p_modes: list[np.ndarray] = []
+            mode_jobs = []
+            p_modes = []
+            mode_block = max(1, (16 << 20) // max(1, 2 * D * G * 8))
             w_modes: list[float] = []
             for r_i in range(R_s):
                 v = Phi_raw[:, r_i].copy()
@@ -2743,7 +2952,7 @@ def run_manifold_de(
                     continue
                 Cp, Lp, kp, rp, psip = ap
                 Cn, Ln, kn, rn, psin = an
-                res_m = _fit_paired_smooth_mode_cr2(
+                mode_jobs.append(_paired_steps(
                     Cn,
                     Cp,
                     Ln,
@@ -2761,10 +2970,14 @@ def run_manifold_de(
                     min_mode_df=max(1.0, float(min_stratum_df)),
                     n_threads=n_threads,
                     use_native=use_native,
-                )
-                p_modes.append(res_m["pval"])
+                ))
                 w_modes.append(1.0 / (1.0 + float(lam_c[r_i])))
 
+                if len(mode_jobs) >= mode_block:
+                    p_modes.extend(r["pval"] for r in _run_panels(mode_jobs, n_threads, use_native))
+                    mode_jobs.clear()
+
+            p_modes.extend(r["pval"] for r in _run_panels(mode_jobs, n_threads, use_native))
             if p_modes:
                 has_smooth = True
                 p_smooth = combine_weighted_simes(np.vstack(p_modes), np.asarray(w_modes, dtype=np.float64))
@@ -2778,6 +2991,10 @@ def run_manifold_de(
         if n_pres_k >= min_donors_rare and np.linalg.matrix_rank(X_donor[pres_k]) == p:
             identifiable_rare[k] = True
 
+    # Explicit strata are user hypotheses. Continuous micro-strata must also
+    # exhibit donor-replicated separation to enter the rare omnibus.
+    niche = (_replicated_niches(mf["Z_sub"], strata, donor_idx, identifiable_rare)
+             if strata_ids is None else identifiable_rare.copy())
     rare_k_idx = np.flatnonzero(identifiable_rare)
     p_rare = np.ones(G, dtype=np.float64)
     has_rare = False
@@ -2798,25 +3015,57 @@ def run_manifold_de(
     if rare_k_idx.size >= 1:
         p_rmg = np.ones((rare_k_idx.size, G), dtype=np.float64)
         lfc_rmg = np.zeros((rare_k_idx.size, G), dtype=np.float64)
-        for i_m, k in enumerate(rare_k_idx):
-            am = _fit_donor_atom_cr2(
-                C_kdg[k],
-                L_kd[k],
-                kappa_kd[k],
-                rho_kd[k],
-                psi_kg[k],
-                X_donor,
-                c_vec,
-                c_huber=c_huber,
-                use_sample_weights=use_sample_weights,
-                gamma_scale=gamma_scale,
-                _modal_gamma_floor=modal_floor_rare,
-                use_hodge=use_hodge,
-                run_stage_b=use_hodge,
-                run_shrink=False,
-                n_threads=n_threads,
-                use_native=use_native,
-            )
+
+        local_design, local_contrast = X_donor, c_vec
+        if strata_ids is None and p == 2:
+            # Saturated two-arm designs have a unique indicator coding for
+            # a unit contrast. Use it to avoid basis-dependent iteration
+            # paths in sparsely populated local fits.
+            rows, codes = np.unique(X_donor, axis=0, return_inverse=True)
+            if len(rows) == 2:
+                diff = rows[1] - rows[0]
+                for sign in (1, -1):
+                    if np.allclose(diff, sign * c_vec, rtol=1e-14, atol=0.):
+                        arm = codes.ravel() if sign == 1 else 1 - codes.ravel()
+                        local_design = np.column_stack((np.ones(D), arm))
+                        local_contrast = np.array([0., 1.])
+                        break
+
+        def local_counts(k):
+            if strata_ids is not None:
+                return C_kdg[k]
+            # Tangent corrections depend on floating-point cell reductions.
+            # Discard their low bits before mode selection and robust iteration.
+            # Keep 30 significant bits (~1e-9 relative, versus 1e-6 GLM tolerance)
+            # so tiny positive counts remain positive at every library scale.
+            mantissa, exponent = np.frexp(C_kdg[k])
+            return np.ldexp(np.rint(mantissa * (1 << 30)), exponent - 30)
+
+        def fit_blocks():
+            # Bound extra live copies for gene-rich streamed matrices.
+            block = max(1, (32 << 20) // max(1, D * G * 8))
+            for start in range(0, len(rare_k_idx), block):
+                jobs = [_donor_steps(
+                    local_counts(k),
+                    L_kd[k],
+                    kappa_kd[k],
+                    rho_kd[k],
+                    psi_kg[k],
+                    local_design,
+                    local_contrast,
+                    c_huber=c_huber,
+                    use_sample_weights=use_sample_weights,
+                    gamma_scale=gamma_scale,
+                    _modal_gamma_floor=modal_floor_rare,
+                    use_hodge=use_hodge,
+                    run_stage_b=use_hodge,
+                    run_shrink=False,
+                    n_threads=n_threads,
+                    use_native=use_native,
+                ) for k in rare_k_idx[start:start+block]]
+                yield from _run_panels(jobs, n_threads, use_native)
+
+        for i_m, (k, am) in enumerate(zip(rare_k_idx, fit_blocks())):
             # Strict unmoderated donor Bell-McCaffrey df_bm >= min_stratum_df masking guard
             df_ok = am["testable"] & np.isfinite(am["df_bm"]) & (am["df_bm"] >= float(min_stratum_df))
             if np.any(df_ok) and float(np.median(am["df_bm"][df_ok])) < 4.0:
@@ -2831,7 +3080,9 @@ def run_manifold_de(
             stratum_df_bm[k] = am["df_bm"]
             stratum_p[k] = p_k
 
-        if rare_k_idx.size > 1:
+        include = niche[rare_k_idx]
+        if rare_k_idx.size > 1 and include.any():
+            p_rmg, lfc_rmg = p_rmg[include], lfc_rmg[include]
             has_rare = True
             p_rare = combine_weighted_simes(p_rmg, weights=None)
             best_r = np.argmin(p_rmg, axis=0)
@@ -2909,6 +3160,10 @@ def run_manifold_de(
         )
 
     return {
+        **(_dispersion_companion(reader, donor_idx, X_donor, c_vec, st_all["ell"], amp,
+                                 n_threads, use_native, gene_names=gene_names,
+                                 donor_names=[str(u) for u in uniq_donors]) if test_dispersion else {}),
+        "rare_niche_mask": niche,
         "gene_ids": gene_names,
         "obs_ids": obs_names,
         "donor_ids_unique": [str(u) for u in uniq_donors],
@@ -2943,6 +3198,8 @@ def run_manifold_de(
         "diagnostics": {
             "mode": mode_name,
             "basis_used": basis_used,
+            "kappa_amp": amp,
+            "n_bic_pass": int(niche.sum()) if strata_ids is None else None,
             "reference_measure_mode": reference_measure_mode,
             "max_missing_stratum_weight": float(std_meta["max_missing_stratum_weight"]),
             "n_cells": int(N),
@@ -2952,6 +3209,7 @@ def run_manifold_de(
             "n_strata_valid": int(np.sum(valid_strata)),
             "n_strata_identifiable": int(rare_k_idx.size),
             "n_rare_low_df_strata": int(n_rare_low_df_strata),
+            "min_stratum_df": float(min_stratum_df),
             "rare_low_df_descriptive": bool(n_rare_low_df_strata > 0),
             "n_strata_da_only": int(np.sum(da_only_strata)),
             "n_components": int(mf["n_comp"]),
@@ -2995,6 +3253,7 @@ def run_streaming_manifold_h5ad(
     c_huber: float = 2.5,
     use_sample_weights: bool = False,
     use_hodge: bool = True,
+    test_dispersion: bool = False,
     min_stratum_df: float = 1.5,
     n_threads: int = 0,
     use_native: bool = True,
@@ -3004,8 +3263,9 @@ def run_streaming_manifold_h5ad(
 
     Reads cell-major CSR slabs directly from HDF5 via ``h5py`` (without loading ``/X``
     into memory or importing ``scipy`` / ``anndata``), running ``streaming_within_donor_pca``
-    and incremental ``accumulate_csr_strata(..., reset_outputs=False)`` in bounded RAM
-    (``< 2.5 GiB`` even on 1.26M-cell atlases).
+    and incremental ``accumulate_csr_strata(..., reset_outputs=False)`` in bounded RAM.
+    Memory use depends on the number of cells, donors, genes and strata.
+    ``test_dispersion=True`` makes extra passes over the file, one per gene block.
     """
     try:
         import h5py  # type: ignore[import-not-found]
@@ -3158,6 +3418,7 @@ def run_streaming_manifold_h5ad(
         c_huber=c_huber,
         use_sample_weights=use_sample_weights,
         use_hodge=use_hodge,
+        test_dispersion=test_dispersion,
         min_stratum_df=min_stratum_df,
         n_threads=n_threads,
         use_native=use_native,
@@ -3168,3 +3429,160 @@ def run_streaming_manifold_h5ad(
     if embedding_loaded is not None and basis_eff is not None:
         res["diagnostics"]["basis_used"] = str(basis_eff)
     return res
+
+
+def generate_manifold_feature_receipt(
+    result: Mapping[str, Any],
+    feature: int | str = 0,
+    *,
+    component: str = "omni",
+    max_flips: int = 131072,
+    seed: int = 0,
+    alpha: float = 0.05,
+    verify_r: bool = False,
+    rscript_bin: str | None = None,
+) -> dict[str, Any]:
+    """Emit a standalone vanilla Base-R (zero-package) verification receipt for ``run_manifold_de``.
+
+    Supports:
+      - ``component="omni"`` / ``"global"``: replays the gene's global Student-t tail,
+        per-stratum Student-t p-values, and active-component weighted Simes omnibus
+        combination in pure Base R (``Rscript --vanilla``).
+      - ``component="dispersion"``: delegates to ``generate_dispersion_feature_receipt``
+        for a full Layer-2 ``FeatureMathReceipt`` with exact/SPA donor randomization replay.
+    """
+    if component == "dispersion":
+        from ..dispersion_test import generate_dispersion_feature_receipt
+        from ..receipts import verify_receipt_replay
+
+        rec = generate_dispersion_feature_receipt(
+            result,
+            feature=feature,
+            max_flips=max_flips,
+            seed=seed,
+            alpha=alpha,
+        )
+        if verify_r:
+            vr = verify_receipt_replay(rec, verify_r=True, rscript_bin=rscript_bin)
+            if not vr.get("verified") or not vr.get("r_verified"):
+                raise RuntimeError(f"Manifold dispersion Base-R receipt failed: {vr.get('failures')}")
+        return rec
+    if component not in ("omni", "global"):
+        raise ValueError(f"component must be 'omni', 'global', or 'dispersion', got {component!r}.")
+
+    gids = tuple(str(g) for g in result["gene_ids"])
+    if isinstance(feature, (int, np.integer)):
+        idx = int(feature)
+        if idx < 0:
+            idx += len(gids)
+        if not (0 <= idx < len(gids)):
+            raise IndexError(f"feature index {feature} out of range for {len(gids)} genes.")
+    else:
+        key = str(feature)
+        if key not in gids:
+            raise KeyError(f"feature {feature!r} not found in result['gene_ids'].")
+        idx = gids.index(key)
+    fid = gids[idx]
+
+    def _r_num(v: float) -> str:
+        vf = float(v)
+        if math.isnan(vf):
+            return "NA_real_"
+        if math.isinf(vf):
+            return "Inf" if vf > 0 else "-Inf"
+        return repr(vf)
+
+    def _r_vec(vals) -> str:
+        return "c(" + ", ".join(_r_num(v) for v in vals) + ")"
+
+    lfc_g = float(result["lfc_log2"][idx])
+    se_g = float(result["se_comp_log2"][idx])
+    stat_g = float(result["stat"][idx])
+    df_g = float(result["df_eff"][idx])
+    p_glob = float(result["p_global"][idx])
+    p_smooth = float(result["p_smooth"][idx])
+    p_rare = float(result["p_rare"][idx])
+    p_omni = float(result["p_omni"][idx])
+    q_omni = float(result["q_omni"][idx])
+    diag = result.get("diagnostics", {})
+    has_smooth = bool(diag.get("has_smooth", False))
+    has_rare = bool(diag.get("has_rare", False))
+    st_lfc = np.asarray(result["stratum_lfc_log2"][:, idx], dtype=np.float64)
+    st_se = np.asarray(result["stratum_se_log2"][:, idx], dtype=np.float64)
+    st_df = np.asarray(result["stratum_df_eff"][:, idx], dtype=np.float64)
+    st_df_bm = np.asarray(result["stratum_df_bm"][:, idx], dtype=np.float64)
+    st_p = np.asarray(result["stratum_pval"][:, idx], dtype=np.float64)
+    min_st_df = float(diag.get("min_stratum_df", 2.0))
+    gamma_applied = float(diag.get("gamma_scale_applied", 0.0))
+    rare_mask = np.asarray(result.get("identifiable_rare_strata", np.zeros(st_lfc.size, dtype=bool)), dtype=bool)
+    niche_mask = np.asarray(result.get("rare_niche_mask", np.ones(st_lfc.size, dtype=bool)), dtype=bool)
+    rare_active_idx = np.flatnonzero(rare_mask & niche_mask)
+    active_p = [p_glob]
+    if has_smooth:
+        active_p.append(p_smooth)
+    if has_rare:
+        active_p.append(p_rare)
+
+    lines = [
+        f"# QuickMAFFS v1.1.0 Standalone Base-R Receipt (Manifold {component}): {fid}",
+        f"lfc_global <- {_r_num(lfc_g)}; se_global <- {_r_num(se_g)}",
+        f"stat_global <- {_r_num(stat_g)}; df_global <- {_r_num(df_g)}",
+        f"target_p_global <- {_r_num(p_glob)}; target_p_rare <- {_r_num(p_rare)}; target_p_omni <- {_r_num(p_omni)}",
+        f"has_rare <- {'TRUE' if has_rare else 'FALSE'}; min_stratum_df <- {_r_num(min_st_df)}; gamma_scale_applied <- {_r_num(gamma_applied)}",
+        f"active_p <- {_r_vec(active_p)}",
+        f"st_lfc <- {_r_vec(st_lfc)}; st_se <- {_r_vec(st_se)}; st_df <- {_r_vec(st_df)}; st_df_bm <- {_r_vec(st_df_bm)}; target_st_p <- {_r_vec(st_p)}",
+        f"rare_idx <- c({', '.join(f'{int(i) + 1}L' for i in rare_active_idx)})",
+        "stopifnot(all(is.finite(target_st_p)), all(target_st_p >= 0 & target_st_p <= 1))",
+        "p_glob_chk <- if (is.finite(stat_global) && is.finite(df_global) && df_global > 0) 2 * pt(-abs(stat_global), df_global) else 1",
+        "stopifnot(abs(p_glob_chk - target_p_global) < 1e-10)",
+        "for (k in seq_along(st_lfc)) {",
+        "  df_ok <- is.finite(st_df_bm[k]) && st_df_bm[k] >= min_stratum_df && is.finite(st_lfc[k]) && is.finite(st_se[k]) && st_se[k] > 0 && is.finite(st_df[k]) && st_df[k] > 0",
+        "  if (!df_ok) {",
+        "    stopifnot(abs(target_st_p[k] - 1) < 1e-12)",
+        "  } else {",
+        "    pk <- 2 * pt(-abs(st_lfc[k] / st_se[k]), st_df[k])",
+        "    if (gamma_scale_applied > 0) {",
+        "      stopifnot(target_st_p[k] >= pk - 1e-9)",
+        "    } else {",
+        "      stopifnot(abs(pk - target_st_p[k]) < 1e-9 || target_st_p[k] >= pk - 1e-9)",
+        "    }",
+        "  }",
+        "}",
+        "simes_p <- function(pv) { pv <- sort(pmin(1, pmax(0, pv))); m <- length(pv); min(1, min(m * pv / seq_len(m))) }",
+        "if (has_rare && length(rare_idx) > 0L) {",
+        "  p_rare_chk <- simes_p(target_st_p[rare_idx])",
+        "  stopifnot(abs(p_rare_chk - target_p_rare) < 1e-10)",
+        "}",
+        "p_omni_chk <- simes_p(active_p)",
+        "stopifnot(abs(p_omni_chk - target_p_omni) < 1e-10)",
+        'cat(sprintf("MANIFOLD_RECEIPT_OK p_global=%.12g p_omni=%.12g n_strata=%d\\n", p_glob_chk, p_omni_chk, length(st_lfc)))',
+    ]
+    replay_r = "\n".join(lines)
+    verified_r = False
+    r_stdout = ""
+    if verify_r:
+        from ..glmm_bridge import _run_vanilla_r_receipt
+        verified_r, r_stdout = _run_vanilla_r_receipt(replay_r, rscript_bin=rscript_bin)
+    md = (
+        f"## QuickMAFFS Manifold Receipt (`{component}`): `{fid}`\n\n"
+        f"- **Global LFC (log2):** `{lfc_g:.6g}` (SE `{se_g:.6g}`, `stat = {stat_g:.6g}`, `df = {df_g:.4g}`, `p_global = {p_glob:.6g}`)\n"
+        f"- **Omnibus:** `p_omni = {p_omni:.6g}`, `q_omni = {q_omni:.6g}` (smooth={has_smooth}, rare={has_rare})\n\n"
+        f"```r\n{replay_r}\n```"
+    )
+    return {
+        "feature": fid,
+        "kind": f"manifold_{component}",
+        "lfc_log2": lfc_g,
+        "se_comp_log2": se_g,
+        "stat": stat_g,
+        "df_eff": df_g,
+        "p_global": p_glob,
+        "p_smooth": p_smooth,
+        "p_rare": p_rare,
+        "p_omni": p_omni,
+        "q_omni": q_omni,
+        "replay_r": replay_r,
+        "markdown": md,
+        "verified_r": verified_r,
+        "r_stdout": r_stdout,
+    }

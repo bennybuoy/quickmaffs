@@ -1,7 +1,7 @@
 """Exact Fisher-consistent Huberized Quasi-NB M-estimator with Group Heteroskedasticity & Clustered Sandwich Covariance."""
 from __future__ import annotations
 
-from functools import lru_cache
+from functools import lru_cache, partial
 import math
 from typing import Any
 import warnings
@@ -20,12 +20,20 @@ from ._design import (
 from ._identifiers import _validate_fit_params, identifier_values
 from ._special import (
     _betainc_zw,
+    _bfrac_scalar,
     _gammainc_p_q_scalar,
+    _log_beta_term,
+    chi2_sf,
     digamma,
+    f_sf,
     t_sf_two_sided,
     trigamma,
 )
 from .native_backend import _validate_unit_ids
+from .eb import fit_f_dist_robustly
+from ._native_robust_eb import (
+    contrast_arm_leverage_native as _native_contrast_arm_leverage,
+)
 def _lgamma_exact_vec(z: np.ndarray) -> np.ndarray:
     """Bit-accurate stdlib math.lgamma over float64 arrays (matches C++ std::lgamma to <1e-15)."""
     arr = np.asarray(z, dtype=np.float64)
@@ -949,6 +957,1739 @@ def smyth_eb_parameters(
     log_s0 = mean_e + float(digamma(half_d0)) - float(np.log(half_d0))
     prior_ratio = float(np.clip(np.exp(log_s0), prior_lo, prior_hi))
     return d0, prior_ratio, False
+
+
+# ---------------------------------------------------------------------------
+# Zero-SciPy Phipson–Smyth (2016) Robust Empirical Bayes & Small-n Guards
+# ---------------------------------------------------------------------------
+
+_GL64_X, _GL64_W = np.polynomial.legendre.leggauss(64)
+_GL64_U = 0.5 * (_GL64_X + 1.0)
+_GL64_WU = 0.5 * _GL64_W
+
+
+def _f_log_sf_scalar(x: float, df1: float, df2: float, *, sf=f_sf) -> float:
+    """Accurate log P(F(df1, df2) >= x), handling deep right tails and huge x without overflow/NaN."""
+    if not math.isfinite(x):
+        return float("-inf") if x > 0.0 else 0.0
+    if x <= 0.0:
+        return 0.0
+    if math.isinf(df2) or df2 > 1e12:
+        p = float(chi2_sf(x * df1, df1)) if x < 1e300 / max(df1, 1.0) else 0.0
+        if p > 1e-290:
+            return math.log(p)
+        log_y = math.log(df1) + math.log(x)
+        y = math.exp(log_y) if log_y < 700.0 else float("inf")
+        a = 0.5 * df1
+        return (a - 1.0) * (log_y - math.log(2.0)) - 0.5 * y - math.lgamma(a)
+    p = float(sf(x, df1, df2)) if x < 1e290 else 0.0
+    if p > 1e-290:
+        return math.log(p)
+    a = 0.5 * df1
+    b = 0.5 * df2
+    log_d2 = math.log(df2)
+    log_t = math.log(df1) + math.log(x)
+    if log_t >= log_d2:
+        log_denom = log_t + math.log1p(math.exp(log_d2 - log_t))
+    else:
+        log_denom = log_d2 + math.log1p(math.exp(log_t - log_d2))
+    log_z = log_d2 - log_denom
+    log_w = log_t - log_denom
+    # Compute exact I_z(b, a) = (z^b w^a / B(b, a)) * bfrac(b, a, z, w) in log space
+    z = math.exp(log_z) if log_z > -700.0 else 0.0
+    w = math.exp(log_w) if log_w > -700.0 else 0.0
+    if z > 1e-290 and w > 1e-290:
+        lam = b * w - a * z
+        if lam >= 0.0:
+            r_cf = _bfrac_scalar(b, a, z, w, lam)
+            if r_cf > 0.0 and math.isfinite(r_cf):
+                return _log_beta_term(b, a, z, w) + math.log(r_cf)
+    # Overflow-safe ultra-deep right tail (z -> 0, w -> 1): I_z(b, a) = z^b w^a / (b B(b, a)) * (1 + O(z))
+    log_b_inv = math.lgamma(a + b) - math.lgamma(a) - math.lgamma(b)
+    return log_b_inv + b * log_z + a * log_w - math.log(b)
+
+
+def _qbeta_scalar(p: float, a: float, b: float) -> float:
+    """Invert regularized incomplete beta I_z(a, b) = p for z in (0, 1) to ~1e-12."""
+    if p <= 0.0:
+        return 0.0
+    if p >= 1.0:
+        return 1.0
+    lo, hi = 0.0, 1.0
+    z = a / (a + b)
+    log_b_inv = math.lgamma(a + b) - math.lgamma(a) - math.lgamma(b)
+    for _ in range(60):
+        cdf = _betainc_zw(a, b, z, 1.0 - z)
+        err = cdf - p
+        if err < 0.0:
+            lo = z
+        else:
+            hi = z
+        if abs(err) <= 1e-12 * max(p, 1.0 - p, 1e-12) or (hi - lo) <= 1e-13 * max(z, 1e-12):
+            break
+        if 1e-15 < z < 1.0 - 1e-15:
+            lp = log_b_inv + (a - 1.0) * math.log(z) + (b - 1.0) * math.log1p(-z)
+            if -600.0 < lp < 600.0:
+                zn = z - err / math.exp(lp)
+                if lo < zn < hi:
+                    z = zn
+                    continue
+        z = 0.5 * (lo + hi)
+    return z
+
+
+def _qgamma_scalar(p: float, a: float) -> float:
+    """Invert regularized lower incomplete gamma P(a, y) = p for y > 0."""
+    if p <= 0.0:
+        return 0.0
+    if p >= 1.0:
+        return float("inf")
+    y = max(a, 0.5)
+    lo = 0.0
+    hi = y
+    while _gammainc_p_q_scalar(a, hi)[0] < p:
+        lo = hi
+        hi *= 2.0
+        if hi > 1e12:
+            break
+    if lo == 0.0:
+        while _gammainc_p_q_scalar(a, y)[0] > p and y > 1e-15:
+            hi = y
+            y *= 0.5
+        lo = y
+    lg_a = math.lgamma(a)
+    z = 0.5 * (lo + hi)
+    for _ in range(60):
+        cdf, _ = _gammainc_p_q_scalar(a, z)
+        err = cdf - p
+        if err < 0.0:
+            lo = z
+        else:
+            hi = z
+        if abs(err) <= 1e-12 * max(p, 1.0 - p, 1e-12) or (hi - lo) <= 1e-13 * max(z, 1e-12):
+            break
+        if z > 1e-30:
+            lp = (a - 1.0) * math.log(z) - z - lg_a
+            if -600.0 < lp < 600.0:
+                zn = z - err / math.exp(lp)
+                if lo < zn < hi:
+                    z = zn
+                    continue
+        z = 0.5 * (lo + hi)
+    return z
+
+
+def _qf_scalar(p: float, df1: float, df2: float) -> float:
+    """Exact quantile of F(df1, df2) at lower-tail probability p in (0, 1)."""
+    if math.isinf(df2) or df2 > 1e12:
+        return 2.0 * _qgamma_scalar(p, 0.5 * df1) / df1
+    z = _qbeta_scalar(p, 0.5 * df1, 0.5 * df2)
+    return (df2 / df1) * (z / max(1.0 - z, 1e-300))
+
+
+def _winsorized_log_f_moments(df1: float, df2: float, p_lo: float, p_hi: float) -> tuple[float, float]:
+    """Exact mean and variance of Winsorized log(F(df1, df2)) with tail probabilities (p_lo, p_hi).
+
+    Uses log-coordinate quadrature (log(y) for chi2/df1, logit(z) = log(z/(1-z)) for Beta(a,b))
+    so integrands are smooth and non-singular even for tiny df2 < 1 and one-sided tails (p_lo=0 or p_hi=0).
+    """
+    eps_p = 1e-12
+    p_lo_eff = max(float(p_lo), eps_p)
+    p_hi_eff = max(float(p_hi), eps_p)
+    if math.isinf(df2) or df2 > 1e12:
+        a = 0.5 * df1
+        y_lo = max(_qgamma_scalar(p_lo_eff, a), 1e-300)
+        y_hi = min(max(_qgamma_scalar(1.0 - p_hi_eff, a), y_lo * (1.0 + 1e-12)), 1e12)
+        ly_lo = math.log(y_lo)
+        ly_hi = math.log(y_hi)
+        ly_nodes = ly_lo + (ly_hi - ly_lo) * _GL64_U
+        y_nodes = np.exp(ly_nodes)
+        log_f = ly_nodes + math.log(2.0 / df1)
+        # In s = log(y), dy = y ds -> pdf(s) = exp(a * s - y - lgamma(a))
+        log_pdf = a * ly_nodes - y_nodes - math.lgamma(a)
+        w = (ly_hi - ly_lo) * _GL64_WU * np.exp(np.clip(log_pdf, -740.0, 700.0))
+        z_lo = ly_lo + math.log(2.0 / df1)
+        z_hi = ly_hi + math.log(2.0 / df1)
+        m = float(np.sum(w * log_f)) + (z_lo * p_lo if p_lo > 0.0 else 0.0) + (z_hi * p_hi if p_hi > 0.0 else 0.0)
+        v = (
+            float(np.sum(w * (log_f - m) ** 2))
+            + (((z_lo - m) ** 2) * p_lo if p_lo > 0.0 else 0.0)
+            + (((z_hi - m) ** 2) * p_hi if p_hi > 0.0 else 0.0)
+        )
+        return m, v
+
+    a = 0.5 * df1
+    b = 0.5 * df2
+    z_lo = min(max(_qbeta_scalar(p_lo_eff, a, b), 1e-15), 1.0 - 1e-15)
+    z_hi = min(max(_qbeta_scalar(1.0 - p_hi_eff, a, b), z_lo), 1.0 - 1e-15)
+    # Logit transform t = log(z / (1 - z)): dz = z(1-z) dt => beta_pdf(z) dz = z^a (1-z)^b / B(a,b) dt
+    # Completely smooth with zero endpoint singularity even when a < 1 or b < 1!
+    t_lo = math.log(z_lo) - math.log1p(-z_lo)
+    t_hi = math.log(z_hi) - math.log1p(-z_hi)
+    tn = t_lo + (t_hi - t_lo) * _GL64_U
+    # Numerically stable log(sigmoid(t)) = -logaddexp(0, -t), log(1 - sigmoid(t)) = -logaddexp(0, t)
+    log_z = -np.logaddexp(0.0, -tn)
+    log_1mz = -np.logaddexp(0.0, tn)
+    log_b_inv = math.lgamma(a + b) - math.lgamma(a) - math.lgamma(b)
+    log_pdf = log_b_inv + a * log_z + b * log_1mz
+    w = (t_hi - t_lo) * _GL64_WU * np.exp(np.clip(log_pdf, -740.0, 700.0))
+    log_ratio = math.log(df2 / df1)
+    log_fn = log_ratio + tn
+    lf_lo = log_ratio + t_lo
+    lf_hi = log_ratio + t_hi
+    m = float(np.sum(w * log_fn)) + (lf_lo * p_lo if p_lo > 0.0 else 0.0) + (lf_hi * p_hi if p_hi > 0.0 else 0.0)
+    v = (
+        float(np.sum(w * (log_fn - m) ** 2))
+        + (((lf_lo - m) ** 2) * p_lo if p_lo > 0.0 else 0.0)
+        + (((lf_hi - m) ** 2) * p_hi if p_hi > 0.0 else 0.0)
+    )
+    return m, v
+
+
+def _tie_averaged_ranks(vals: np.ndarray, rtol: float = 1e-12) -> tuple[np.ndarray, np.ndarray]:
+    """Return 1-based tie-averaged ascending ranks and tie-group IDs (grouping within rtol)."""
+    n = vals.size
+    order = np.argsort(vals, kind="mergesort")
+    sv = vals[order]
+    ranks = np.empty(n, dtype=np.float64)
+    grp_ord = np.empty(n, dtype=np.int64)
+    i = 0
+    gid = 0
+    while i < n:
+        j = i + 1
+        base = float(sv[i])
+        tol = rtol * max(abs(base), 1.0)
+        while j < n and abs(float(sv[j]) - base) <= tol:
+            j += 1
+        avg_r = 0.5 * (float(i + 1) + float(j))
+        ranks[order[i:j]] = avg_r
+        grp_ord[i:j] = gid
+        gid += 1
+        i = j
+    grp_id = np.empty(n, dtype=np.int64)
+    grp_id[order] = grp_ord
+    return ranks, grp_id
+
+
+def _solve_outlier_df2(
+    max_f: float,
+    df1: float,
+    d_hi: float,
+    log_sf_fn,
+) -> float:
+    """Solve log P(F_{df1, d} >= max_f) = log(0.5) on [1e-6, min(d_hi, 1e6)] by bisection."""
+    lo_d = 1e-6
+    hi_d = min(d_hi, 1e6) if math.isfinite(d_hi) else 1e6
+    if (not math.isfinite(max_f)) or max_f <= 0.0 or hi_d <= lo_d:
+        return lo_d
+    target = math.log(0.5)
+    f_lo = log_sf_fn(max_f, df1, lo_d)
+    if (not math.isfinite(f_lo)) or f_lo <= target:
+        return lo_d
+    f_hi = log_sf_fn(max_f, df1, hi_d)
+    if math.isfinite(f_hi) and f_hi >= target:
+        return hi_d
+    lo_l = math.log(lo_d)
+    hi_l = math.log(hi_d)
+    for _ in range(52):
+        mid_l = 0.5 * (lo_l + hi_l)
+        fm = log_sf_fn(max_f, df1, math.exp(mid_l))
+        if math.isfinite(fm) and fm > target:
+            lo_l = mid_l
+        else:
+            hi_l = mid_l
+    return math.exp(0.5 * (lo_l + hi_l))
+
+
+def _pava_monotone_desc_f(
+    df2_raw: np.ndarray,
+    grp_id: np.ndarray,
+) -> np.ndarray:
+    """Tie-grouped Pool Adjacent Violators (Barlow et al. 1972), non-decreasing as fstat decreases."""
+    n = df2_raw.size
+    if n == 0:
+        return df2_raw.copy()
+    n_groups = int(np.max(grp_id)) + 1
+    g_sum = np.zeros(n_groups, dtype=np.float64)
+    g_cnt = np.zeros(n_groups, dtype=np.int64)
+    g_inf = np.zeros(n_groups, dtype=bool)
+    for i in range(n):
+        g = int(grp_id[i])
+        v = float(df2_raw[i])
+        g_cnt[g] += 1
+        if math.isinf(v):
+            g_inf[g] = True
+        else:
+            g_sum[g] += v
+    blk_val: list[float] = []
+    blk_wt: list[int] = []
+    blk_cnt: list[int] = []
+    for g in range(n_groups - 1, -1, -1):
+        w = int(g_cnt[g])
+        val = float("inf") if g_inf[g] else (g_sum[g] / float(w))
+        blk_val.append(val)
+        blk_wt.append(w)
+        blk_cnt.append(1)
+        while len(blk_val) >= 2 and blk_val[-2] > blk_val[-1]:
+            v2, w2, c2 = blk_val.pop(), blk_wt.pop(), blk_cnt.pop()
+            v1, w1, c1 = blk_val[-1], blk_wt[-1], blk_cnt[-1]
+            w_tot = w1 + w2
+            blk_val[-1] = (
+                float("inf")
+                if (math.isinf(v1) or math.isinf(v2))
+                else ((v1 * float(w1) + v2 * float(w2)) / float(w_tot))
+            )
+            blk_wt[-1] = w_tot
+            blk_cnt[-1] = c1 + c2
+    g_out = np.empty(n_groups, dtype=np.float64)
+    pos = n_groups - 1
+    for val, cnt in zip(blk_val, blk_cnt):
+        for _ in range(cnt):
+            g_out[pos] = val
+            pos -= 1
+    return g_out[grp_id]
+
+
+def phipson_smyth_eb_parameters(
+    ratio_sm: np.ndarray,
+    df_eff: np.ndarray,
+    winsor_tail_p: tuple[float, float] = (0.05, 0.10),
+    prior_lo: float = 0.01,
+    prior_hi: float = 100.0,
+    *, use_native: bool = True,
+) -> tuple[float, float, np.ndarray, np.ndarray]:
+    """Zero-SciPy Phipson-Smyth (2016) robust empirical Bayes scaled-F variance moderation.
+
+    Clean-room implementation of Winsorised log-F moment estimation of ``(d0, s0^2)``
+    and gene-specific posterior prior degrees of freedom ``df2_shrunk[g]``
+    (Phipson, Lee, Majewski, Alexander & Smyth 2016, *Ann. Appl. Stat.* 10(2):946-963),
+    using exact log-space bisection for the outlier prior df median-match equation
+    ``P(F_{df1, d0_out} >= F_max) = 0.5`` and tie-grouped Pool Adjacent Violators
+    (Barlow et al. 1972) isotonic smoothing. Prior scale is bounded to
+    ``[prior_lo, prior_hi] = [0.01, 100.0]`` and downstream pipeline moderation caps
+    ``d0`` at ``d0_cap = 50.0``.
+
+    Returns ``(d0, s02, df2_shrunk, prob_outlier)`` where ``df2_shrunk`` and
+    ``prob_outlier`` have shape ``(n,)``.
+    """
+    # A reference fit must not switch tail implementations when core is installed.
+    sf = f_sf if use_native else partial(f_sf, use_native=False)
+    log_sf = partial(_f_log_sf_scalar, sf=sf)
+    x_raw = np.asarray(ratio_sm, dtype=np.float64).ravel()
+    df_raw = np.asarray(df_eff, dtype=np.float64).ravel()
+    n_orig = x_raw.size
+    ok = np.isfinite(x_raw) & (x_raw >= 0.0) & np.isfinite(df_raw) & (df_raw > 1e-6)
+    if not np.all(ok):
+        if int(np.sum(ok)) < 2:
+            return float("inf"), 1.0, np.full(n_orig, float("inf"), dtype=np.float64), np.zeros(n_orig, dtype=np.float64)
+        d0_s, s0_s, df2s_s, pout_s = phipson_smyth_eb_parameters(
+            x_raw[ok], df_raw[ok], winsor_tail_p=winsor_tail_p, prior_lo=prior_lo, prior_hi=prior_hi, use_native=use_native
+        )
+        df2_full = np.full(n_orig, d0_s, dtype=np.float64)
+        pout_full = np.zeros(n_orig, dtype=np.float64)
+        df2_full[ok] = df2s_s
+        pout_full[ok] = pout_s
+        return d0_s, s0_s, df2_full, pout_full
+
+    x_arr = x_raw.copy()
+    df_arr = np.maximum(df_raw, 1.0)
+    n = x_arr.size
+    if n == 0:
+        return float("inf"), 1.0, np.empty(0, dtype=np.float64), np.empty(0, dtype=np.float64)
+    med = float(np.median(x_arr))
+    if not math.isfinite(med) or med <= 0.0:
+        return float("inf"), 1.0, np.full(n, float("inf"), dtype=np.float64), np.zeros(n, dtype=np.float64)
+    x_arr = np.maximum(x_arr, med * 1e-12)
+
+    if n < 3:
+        d0, s02, is_inf = smyth_eb_parameters(x_arr, df_arr, prior_lo, prior_hi)
+        d0_out = float("inf") if is_inf else d0
+        return d0_out, s02, np.full(n, d0_out, dtype=np.float64), np.zeros(n, dtype=np.float64)
+
+    p_lo, p_hi = float(winsor_tail_p[0]), float(winsor_tail_p[1])
+    d0_nr, s0_nr, nr_is_inf = smyth_eb_parameters(x_arr, df_arr, prior_lo, prior_hi)
+
+    if p_lo < 1.0 / n and p_hi < 1.0 / n:
+        d0_out = float("inf") if nr_is_inf else d0_nr
+        return d0_out, s0_nr, np.full(n, d0_out, dtype=np.float64), np.zeros(n, dtype=np.float64)
+
+    df1_max = float(np.max(df_arr))
+    df1_min = float(np.min(df_arr))
+    x_eq = x_arr.copy()
+    if (df1_max - df1_min) > 1e-6 * max(df1_max, 1.0):
+        d2_map = float("inf") if nr_is_inf else d0_nr
+        f_orig = x_arr / max(s0_nr, 1e-30)
+        need = df_arr < (df1_max - 1e-9)
+        if np.any(need):
+            idx_n = np.flatnonzero(need)
+            if math.isinf(d2_map):
+                p_up = np.asarray(chi2_sf(f_orig[idx_n] * df_arr[idx_n], df_arr[idx_n]), dtype=np.float64)
+            else:
+                p_up = np.asarray(sf(f_orig[idx_n], df_arr[idx_n], d2_map), dtype=np.float64)
+            q_lo_g = _qf_scalar(1e-12, df1_max, d2_map)
+            q_hi_g = _qf_scalar(1.0 - 1e-12, df1_max, d2_map)
+            lf_grid = np.linspace(math.log(max(q_lo_g, 1e-30)), math.log(max(q_hi_g, 1e-20)), 256)
+            f_grid = np.exp(lf_grid)
+            if math.isinf(d2_map):
+                sf_grid = np.asarray(chi2_sf(f_grid * df1_max, df1_max), dtype=np.float64)
+            else:
+                sf_grid = np.asarray(sf(f_grid, df1_max, d2_map), dtype=np.float64)
+            sf_inc = sf_grid[::-1]
+            lf_rev = lf_grid[::-1]
+            is_up = p_up <= 0.5
+            f_mapped = np.empty_like(p_up)
+            if np.any(is_up):
+                pu_sub = p_up[is_up]
+                in_g = pu_sub >= float(sf_inc[0])
+                fm_up = np.empty_like(pu_sub)
+                if np.any(in_g):
+                    log_sf_inc = np.log(np.maximum(sf_inc, 1e-300))
+                    fm_up[in_g] = np.exp(np.interp(np.log(pu_sub[in_g]), log_sf_inc, lf_rev))
+                if np.any(~in_g):
+                    up_pos = np.flatnonzero(is_up)
+                    for ii in np.flatnonzero(~in_g):
+                        g_loc = idx_n[up_pos[ii]]
+                        lt_target = log_sf(float(f_orig[g_loc]), float(df_arr[g_loc]), d2_map)
+                        lo_b, hi_b = float(lf_grid[-1]), float(lf_grid[-1]) + 2.0
+                        while log_sf(math.exp(hi_b), df1_max, d2_map) > lt_target and hi_b < 500.0:
+                            lo_b = hi_b
+                            hi_b += 4.0
+                        for _ in range(40):
+                            mid_b = 0.5 * (lo_b + hi_b)
+                            if log_sf(math.exp(mid_b), df1_max, d2_map) > lt_target:
+                                lo_b = mid_b
+                            else:
+                                hi_b = mid_b
+                        fm_up[ii] = math.exp(0.5 * (lo_b + hi_b))
+                f_mapped[is_up] = fm_up
+            if np.any(~is_up):
+                cdf_grid = np.clip(1.0 - sf_grid, 1e-300, 1.0)
+                cdf_sub = np.clip(1.0 - p_up[~is_up], float(cdf_grid[0]), 0.5)
+                f_mapped[~is_up] = np.exp(np.interp(np.log(cdf_sub), np.log(cdf_grid), lf_grid))
+            x_eq[idx_n] = f_mapped * s0_nr
+
+    z = np.log(x_eq)
+    z_sorted = np.sort(z)
+    k_trim = int(math.floor(p_hi * n))
+    ztrend = float(np.mean(z_sorted[k_trim : n - k_trim])) if (2 * k_trim < n) else float(np.mean(z_sorted))
+    zresid = z - ztrend
+    q_lo, q_hi = float(np.quantile(zresid, p_lo)), float(np.quantile(zresid, 1.0 - p_hi))
+    zwins = np.clip(zresid, q_lo, q_hi)
+    zwmean = float(np.mean(zwins))
+    zwvar = float(np.var(zwins, ddof=1))
+
+    m_inf, v_inf = _winsorized_log_f_moments(df1_max, float("inf"), p_lo, p_hi)
+    if zwvar <= v_inf:
+        d0 = float("inf")
+        ztrend_corr = ztrend + zwmean - m_inf
+        s02 = float(np.clip(math.exp(ztrend_corr), prior_lo, prior_hi))
+        fstat = np.exp(z - ztrend_corr)
+        tail_p = np.asarray(chi2_sf(fstat * df1_max, df1_max), dtype=np.float64)
+        ranks, grp_id = _tie_averaged_ranks(fstat, rtol=1e-12)
+        emp_tail = (n - ranks + 0.5) / float(n)
+        prob_not_out = np.minimum(tail_p / emp_tail, 1.0)
+        prob_out = 1.0 - prob_not_out
+        df2_shrunk = np.full(n, float("inf"), dtype=np.float64)
+        out_m = prob_out > 0.0
+        if np.any(out_m):
+            max_f = float(np.max(fstat))
+            df2_out = _solve_outlier_df2(max_f, df1_max, 1e6, log_sf)
+            df2_shrunk[out_m] = df2_out / prob_out[out_m]
+            df2_shrunk = _pava_monotone_desc_f(df2_shrunk, grp_id)
+        return d0, s02, df2_shrunk, prob_out
+
+    if nr_is_inf:
+        u_lo = 1e-4 / (1.0 + 1e-4)
+    else:
+        u_lo = d0_nr / (1.0 + d0_nr)
+    _, v_lo = _winsorized_log_f_moments(df1_max, u_lo / (1.0 - u_lo), p_lo, p_hi)
+    if zwvar >= v_lo:
+        d0 = u_lo / (1.0 - u_lo)
+    else:
+        lo_u, hi_u = u_lo, 1.0 - 1e-10
+        for _ in range(42):
+            mid_u = 0.5 * (lo_u + hi_u)
+            d_mid = mid_u / (1.0 - mid_u)
+            _, v_mid = _winsorized_log_f_moments(df1_max, d_mid, p_lo, p_hi)
+            if v_mid > zwvar:
+                lo_u = mid_u
+            else:
+                hi_u = mid_u
+        u_sol = 0.5 * (lo_u + hi_u)
+        d0 = u_sol / (1.0 - u_sol)
+
+    m_sol, _ = _winsorized_log_f_moments(df1_max, d0, p_lo, p_hi)
+    ztrend_corr = ztrend + zwmean - m_sol
+    s02 = float(np.clip(math.exp(ztrend_corr), prior_lo, prior_hi))
+    fstat = np.exp(z - ztrend_corr)
+
+    tail_p = np.asarray(sf(fstat, df1_max, d0), dtype=np.float64)
+    log_tail_p = np.empty(n, dtype=np.float64)
+    safe = tail_p > 1e-290
+    log_tail_p[safe] = np.log(tail_p[safe])
+    if np.any(~safe):
+        for idx_s in np.flatnonzero(~safe):
+            log_tail_p[idx_s] = log_sf(float(fstat[idx_s]), df1_max, d0)
+
+    ranks, grp_id = _tie_averaged_ranks(fstat, rtol=1e-12)
+    log_emp_tail = np.log((n - ranks + 0.5) / float(n))
+    log_prob_not_out = np.minimum(log_tail_p - log_emp_tail, 0.0)
+    prob_not_out = np.exp(log_prob_not_out)
+    prob_out = -np.expm1(log_prob_not_out)
+
+    if np.any(log_prob_not_out < 0.0):
+        max_f = float(np.max(fstat))
+        df2_out = _solve_outlier_df2(max_f, df1_max, d0, log_sf)
+        df2_raw = prob_not_out * d0 + prob_out * df2_out
+        df2_shrunk = _pava_monotone_desc_f(df2_raw, grp_id)
+    else:
+        df2_shrunk = np.full(n, d0, dtype=np.float64)
+
+    return d0, s02, df2_shrunk, prob_out
+
+
+def _max_design_leverage(X: np.ndarray) -> float:
+    """Strictly GL(P)- and S_N-invariant max hat-matrix leverage max_i (X (X^T X)^+ X^T)_{ii}."""
+    X_arr = np.asarray(X, dtype=np.float64)
+    if X_arr.ndim != 2 or X_arr.shape[0] == 0 or X_arr.shape[1] == 0:
+        return 1.0
+    col_s = np.max(np.abs(X_arr), axis=0)
+    nz = col_s > 0.0
+    if not np.any(nz):
+        return 0.0
+    X_eq = X_arr[:, nz] / col_s[nz][None, :]
+    U, s, _ = np.linalg.svd(X_eq, full_matrices=False)
+    tol = float(s.max(initial=0.0)) * np.finfo(np.float64).eps * max(X_eq.shape)
+    rank = int(np.count_nonzero(s > tol))
+    if rank == 0:
+        return 0.0
+    Q = U[:, :rank]
+    return float(np.max(np.sum(Q * Q, axis=1)))
+
+
+def _contrast_effective_arm_leverage_py(
+    X: np.ndarray,
+    contrast: np.ndarray | None = None,
+) -> float:
+    """Pure-NumPy reference implementation of ``_contrast_effective_arm_leverage``.
+
+    Kept verbatim as the fallback when ``native/libquickmaffs_robust_eb.so`` is
+    absent; the public wrapper dispatches to the C99 kernel by default.
+
+    For a contrast dual vector ``d = Q c_q`` (where ``Q`` is an orthonormal basis of ``col(X)``),
+    uses the minimum Kish effective sample size across the positive and negative arms of ``d``:
+    ``n_arm_eff = min((sum d_+)^2 / ||d_+||^2, (sum d_-)^2 / ||d_-||^2)``, returning
+    ``h_c = 1 / n_arm_eff``. Falls back to ``||d||_4^4 / ||d||_2^4`` for one-sided contrasts,
+    or whole-design ``_max_design_leverage(X)`` when no valid contrast is supplied.
+
+    On balanced k-per-group designs (even with 8 groups), ``h_c = 1/k`` exactly; on large-N
+    cohorts with nuisance continuous covariates (e.g. ``20v20 + age``) or a small off-target
+    nuisance batch (e.g. ``50v50 + 2-sample batch``), ``h_c ~ 1/n_arm`` instead of blowing up
+    to the worst single-row hat leverage.
+    """
+    if contrast is None:
+        return _max_design_leverage(X)
+    X_arr = np.asarray(X, dtype=np.float64)
+    if X_arr.ndim != 2 or X_arr.shape[0] == 0 or X_arr.shape[1] == 0:
+        return 0.0
+    C_arr = np.asarray(contrast, dtype=np.float64)
+    if C_arr.ndim == 1:
+        C_arr = C_arr.reshape(1, -1)
+    if C_arr.shape[0] == 0 or C_arr.shape[1] != X_arr.shape[1]:
+        return _max_design_leverage(X_arr)
+    col_s = np.max(np.abs(X_arr), axis=0)
+    nz = col_s > 0.0
+    if not np.any(nz):
+        return 0.0
+    X_eq = X_arr[:, nz] / col_s[nz][None, :]
+    C_eq = C_arr[:, nz] / col_s[nz][None, :]
+    U, s, Vt = np.linalg.svd(X_eq, full_matrices=False)
+    tol = float(s.max(initial=0.0)) * np.finfo(np.float64).eps * max(X_eq.shape)
+    keep = s > tol
+    if not np.any(keep):
+        return 0.0
+    Q = U[:, keep]
+    s_k = s[keep]
+    Vt_k = Vt[keep, :]
+    max_hc = 0.0
+    found = False
+    for r in range(C_eq.shape[0]):
+        cr = C_eq[r]
+        if not np.all(np.isfinite(cr)) or float(np.max(np.abs(cr))) == 0.0:
+            continue
+        if np.any(C_arr[r, ~nz] != 0):
+            continue
+        cr = cr / np.max(np.abs(cr))
+        projected = Vt_k @ cr
+        # A difference of squared norms cannot resolve a 1e-20 residual.
+        lost = cr - Vt_k.T @ projected
+        threshold = 1e-20 * (cr @ cr)
+        if projected @ projected <= threshold or lost @ lost > threshold:
+            continue
+        cq = projected / s_k
+        norm_cq = float(np.linalg.norm(cq))
+        if not (math.isfinite(norm_cq) and norm_cq > 0.0):
+            continue
+        d = Q @ (cq / norm_cq)  # unit-norm dual vector, strictly GL(P)/scale invariant
+        d_max = float(np.max(np.abs(d)))
+        if d_max <= 0.0:
+            continue
+        dtol = 1e-9 * d_max
+        dp = d[d > dtol]
+        dn = -d[d < -dtol]
+        if dp.size > 0 and dn.size > 0:
+            sp1 = float(np.sum(np.sort(dp)))
+            sp2 = float(np.sum(np.sort(dp * dp)))
+            sn1 = float(np.sum(np.sort(dn)))
+            sn2 = float(np.sum(np.sort(dn * dn)))
+            n_eff_p = (sp1 * sp1) / max(sp2, 1e-300)
+            n_eff_n = (sn1 * sn1) / max(sn2, 1e-300)
+            hc = 1.0 / max(min(n_eff_p, n_eff_n), 1.0)
+        else:
+            d2 = d * d
+            s2 = float(np.sum(np.sort(d2)))
+            s4 = float(np.sum(np.sort(d2 * d2)))
+            hc = s4 / max(s2 * s2, 1e-300)
+        found = True
+        if hc > max_hc:
+            max_hc = hc
+    return max_hc if found else _max_design_leverage(X_arr)
+
+
+def _contrast_effective_arm_leverage(
+    X: np.ndarray,
+    contrast: np.ndarray | None = None,
+    *,
+    snap: bool = False,
+) -> float:
+    """Strictly GL(P)/S_N/contrast-scale-invariant effective arm leverage along tested contrast(s).
+
+    For a contrast dual vector ``d = Q c_q`` (where ``Q`` is an orthonormal basis of ``col(X)``),
+    uses the minimum Kish effective sample size across the positive and negative arms of ``d``:
+    ``n_arm_eff = min((sum d_+)^2 / ||d_+||^2, (sum d_-)^2 / ||d_-||^2)``, returning
+    ``h_c = 1 / n_arm_eff``. Falls back to ``||d||_4^4 / ||d||_2^4`` for one-sided contrasts,
+    or whole-design ``_max_design_leverage(X)`` when no valid contrast is supplied.
+
+    Tier selection uses ``snap=True`` for the common 2**-30 grid. Raw diagnostics
+    retain their original precision for cross-backend comparisons.
+    On balanced k-per-group designs (even with 8 groups), ``h_c = 1/k`` exactly; on large-N
+    cohorts with nuisance continuous covariates (e.g. ``20v20 + age``) or a small off-target
+    nuisance batch (e.g. ``50v50 + 2-sample batch``), ``h_c ~ 1/n_arm`` instead of blowing up
+    to the worst single-row hat leverage.
+
+    Dispatches to the pure-C99 OpenMP kernel ``qm_contrast_arm_leverage_c``
+    (``native/libquickmaffs_robust_eb.so``, one-sided Jacobi SVD) when a valid 2-D
+    contrast matrix is supplied and the library is available; all pre-checks and
+    the ``contrast=None`` path are identical to the pure-NumPy reference
+    (``_contrast_effective_arm_leverage_py``), which remains the fallback.
+    """
+    if contrast is None:
+        return _max_design_leverage(X)
+    X_arr = np.asarray(X, dtype=np.float64)
+    if X_arr.ndim != 2 or X_arr.shape[0] == 0 or X_arr.shape[1] == 0:
+        return 0.0
+    C_arr = np.asarray(contrast, dtype=np.float64)
+    if C_arr.ndim == 1:
+        C_arr = C_arr.reshape(1, -1)
+    if C_arr.shape[0] == 0 or C_arr.shape[1] != X_arr.shape[1]:
+        return _max_design_leverage(X_arr)
+    if C_arr.ndim == 2:
+        try:
+            native = _native_contrast_arm_leverage(X_arr, C_arr)
+        except Exception:
+            native = None
+        if native is not None:
+            return _snap_dyadic(native) if snap else native
+    raw = _contrast_effective_arm_leverage_py(X_arr, C_arr)
+    return _snap_dyadic(raw) if snap else raw
+
+
+def _small_n_sample_weight_guard(
+    use_sample_weights: bool,
+    X: np.ndarray,
+    clusters: np.ndarray | None,
+    contrast: np.ndarray | None = None,
+) -> bool:
+    """Disable sample-level quality downweighting when unclustered contrast arm support <= 6.
+
+    Prevents sample quality weights from deleting a single biological replicate in tiny
+    arms (n_arm_eff <= 6, contrast leverage h_c >= 1/6) across all genes, while leaving
+    large-N cohorts with continuous covariates or small off-target batches untouched.
+    Strictly GL(P)-, S_N-, and contrast-scale-invariant.
+    """
+    if not use_sample_weights or clusters is not None:
+        return bool(use_sample_weights)
+    h_c = _contrast_effective_arm_leverage(X, contrast, snap=True)
+    if h_c > (1.0 / 6.25):
+        return False
+    return True
+
+
+def _effective_c_huber_for_robust_eb(
+    c_huber: float,
+    X: np.ndarray,
+    clusters: np.ndarray | None,
+    contrast: np.ndarray | None = None,
+) -> float:
+    """Smooth GL(P)/S_N-invariant contrast-leverage-adjusted Huber cutoff c / (1 - min(h_c, 0.5)).
+
+    Relieves finite-sample 1-of-n minority clipping on small tested arms (e.g. n=3 -> 2.70,
+    n=4 -> 2.40, n=6 -> 2.16) while converging smoothly to exact c_huber as n_arm -> inf
+    without being distorted by nuisance covariates or small off-target batches.
+    """
+    if clusters is not None or not math.isfinite(float(c_huber)):
+        return float(c_huber)
+    h_c = _contrast_effective_arm_leverage(X, contrast)
+    return float(c_huber) / (1.0 - min(h_c, 0.5))
+
+
+def _compute_full_design_log_var_ratio(
+    Y: np.ndarray,
+    X: np.ndarray,
+    off: np.ndarray,
+    mean_mu: np.ndarray,
+    eb_apply: np.ndarray,
+) -> tuple[np.ndarray | None, int]:
+    """Strictly GL(P)- and S_N-invariant full-design unclipped log-count residual variance ratio.
+
+    Returns ``(r_log, df_resid)`` where ``r_log = s2_log / s2_prior`` across abundance
+    strata on ``df_resid = N - rank(X)``. Used by ``eb_mode="robust_two_sided"`` to detect
+    bimodal/high-variance genes across all arms even when 2-arm Huber residuals are clipped.
+    """
+    G, N = Y.shape
+    if G == 0 or N == 0 or int(np.sum(eb_apply)) < 3:
+        return None, 0
+    col_s = np.max(np.abs(X), axis=0)
+    nz = col_s > 0.0
+    if not np.any(nz):
+        rank = 0
+        Q = np.zeros((N, 0), dtype=np.float64)
+    else:
+        X_eq = X[:, nz] / col_s[nz][None, :]
+        U, s, _ = np.linalg.svd(X_eq, full_matrices=False)
+        tol = float(s.max(initial=0.0)) * np.finfo(np.float64).eps * max(X_eq.shape)
+        rank = int(np.count_nonzero(s > tol))
+        Q = U[:, :rank]
+    df_resid = N - rank
+    if df_resid < 2:
+        return None, 0
+    O = off[None, :] if off.ndim == 1 else off
+    log_y = np.log(np.maximum(np.where(np.isfinite(Y), Y, 0.0), 0.0) + 0.5) - np.where(np.isfinite(O), O, 0.0)
+    res = log_y - (log_y @ Q) @ Q.T if rank > 0 else log_y
+    s2_log = np.sum(res * res, axis=1) / float(df_resid)
+    s2_prior = np.ones(G, dtype=np.float64)
+    n_app = int(np.sum(eb_apply))
+    abundance = np.log1p(np.maximum(mean_mu[eb_apply], 0.0))
+    bins = min(10, max(1, n_app // 50))
+    edges = np.quantile(abundance, np.arange(1, bins) / bins)
+    strata = np.searchsorted(edges, np.log1p(np.maximum(mean_mu, 0.0)))
+    for j in range(bins):
+        rows = eb_apply & (strata == j)
+        if np.any(rows):
+            s2_prior[rows] = max(float(np.median(s2_log[rows])), 1e-12)
+    return s2_log / np.maximum(s2_prior, 1e-12), df_resid
+
+
+def _robust_eb_parameters(ratio, df):
+    """Dispatch fitted priors while keeping phipson_smyth_eb_parameters as the reference."""
+    fit = fit_f_dist_robustly(ratio, df)
+    return fit["d0"], fit["s02"], fit["d0_eff"], fit["prob_outlier"]
+
+
+def _robust_two_sided_eb_posterior(
+    var_sand: np.ndarray,
+    model_prior: np.ndarray,
+    df_eff: np.ndarray,
+    eb_apply: np.ndarray,
+    mean_mu: np.ndarray,
+    *,
+    Y: np.ndarray | None = None,
+    X: np.ndarray | None = None,
+    off: np.ndarray | None = None,
+    clusters: np.ndarray | None = None,
+    d0_cap: float = 50.0,
+    precomputed_log_eb: tuple[np.ndarray, float] | None = None,
+    log_cache: dict | None = None,
+    replay: dict | None = None,
+) -> tuple[np.ndarray, np.ndarray, float, float, np.ndarray]:
+    """Compute Phipson–Smyth robust two-sided EB posterior ``(var_post, df_post, d0, s02, df_prior)``.
+
+    Combines Phipson–Smyth winsorized ``(d0_c, s02_c, df_pr_c)`` on the contrast variance ratio
+    ``ratio_sm = var_sand / model_prior`` with full-design unclipped log-residual variance
+    outlier shrinkage ``df_pr_l`` (when ``clusters is None`` and ``df_resid >= 2``) via
+    ``df_prior[g] = min(df_pr_c[g], df_pr_l[g])``. Outlier/bimodal high-variance genes receive
+    sharply reduced gene-specific ``df_prior[g]`` (and ``0`` for extreme upper outliers),
+    preventing downward variance shrinkage while giving well-behaved genes full two-sided EB.
+    """
+    var_sand = np.asarray(var_sand, dtype=np.float64)
+    model_prior = np.asarray(model_prior, dtype=np.float64)
+    df_eff = np.asarray(df_eff, dtype=np.float64)
+    eb_apply = np.asarray(eb_apply, dtype=bool)
+    mean_mu = np.asarray(mean_mu, dtype=np.float64)
+    G = var_sand.shape[0]
+    ratio_sm = var_sand / np.maximum(model_prior, 1e-18)
+    if clusters is not None:
+        ratio_sm = np.clip(ratio_sm, 1e-4, 1e4)
+    n_apply = int(np.sum(eb_apply))
+    eb_fit = eb_apply.copy()
+    if n_apply > 20:
+        eb_fit &= (ratio_sm > 1e-3) & (ratio_sm < 1e3)
+        if int(np.sum(eb_fit)) < 2:
+            eb_fit = eb_apply.copy()
+
+    d0_c, s02_c, df2s_c, _ = _robust_eb_parameters(ratio_sm[eb_fit], df_eff[eb_fit])
+    d0_c_cap = min(d0_c, d0_cap) if math.isfinite(d0_c) else d0_cap
+    df_pr_c = np.full(G, d0_c_cap, dtype=np.float64)
+    df_pr_c[eb_fit] = np.minimum(df2s_c, d0_cap)
+    df_pr_c[eb_apply & (~eb_fit) & (ratio_sm >= 1e3)] = 0.0
+
+    prior_ratio = np.full(G, s02_c, dtype=np.float64)
+    if clusters is not None:
+        n_bins = min(10, max(1, int(np.sum(eb_fit)) // 50))
+        edges = np.quantile(mean_mu[eb_fit], np.arange(1, n_bins) / n_bins)
+        strata = np.searchsorted(edges, mean_mu)
+        for j in range(n_bins):
+            train = eb_fit & (strata == j)
+            if int(np.sum(train)) >= 3:
+                prior_ratio[strata == j] = _robust_eb_parameters(ratio_sm[train], df_eff[train])[1]
+            elif int(np.sum(train)) == 2:
+                prior_ratio[strata == j] = smyth_eb_parameters(ratio_sm[train], df_eff[train])[1]
+
+    if replay is not None:
+        replay.update(apply=eb_apply, fit=eb_fit, ratio=ratio_sm, df=df_eff,
+                      var=var_sand, model=model_prior, strata=None if clusters is None else strata)
+    if clusters is None:
+        mask_key = eb_apply.tobytes()
+        if log_cache is not None and mask_key in log_cache:
+            df_pr_l, log_inputs = log_cache[mask_key]
+            if df_pr_l is None:
+                df_pr_l = df_pr_c
+            elif replay is not None:
+                replay["log_inputs"] = log_inputs
+        elif precomputed_log_eb is not None:
+            df_pr_l, _ = precomputed_log_eb
+        elif Y is not None and X is not None and off is not None:
+            r_log, df_resid = _compute_full_design_log_var_ratio(Y, X, off, mean_mu, eb_apply)
+            if r_log is not None:
+                log_fit = eb_apply & np.isfinite(r_log) & (r_log > 1e-4) & (r_log < 1e4)
+                if int(np.sum(log_fit)) >= 3:
+                    d0_l, _, df2s_l, _ = _robust_eb_parameters(
+                        r_log[log_fit], np.full(int(np.sum(log_fit)), float(df_resid), dtype=np.float64)
+                    )
+                    d0_l_cap = min(d0_l, d0_cap) if math.isfinite(d0_l) else d0_cap
+                    df_pr_l = np.full(G, d0_l_cap, dtype=np.float64)
+                    df_pr_l[log_fit] = np.minimum(df2s_l, d0_cap)
+                    df_pr_l[eb_apply & (~log_fit) & (r_log >= 1e4)] = 0.0
+                else:
+                    df_pr_l = df_pr_c
+            else:
+                df_pr_l = df_pr_c
+            if log_cache is not None:
+                log_inputs = None if df_pr_l is df_pr_c else (r_log, df_resid, log_fit)
+                log_cache[mask_key] = (None if log_inputs is None else df_pr_l, log_inputs)
+                if replay is not None and log_inputs is not None:
+                    replay["log_inputs"] = log_inputs
+        else:
+            df_pr_l = df_pr_c
+        df_prior = np.minimum(df_pr_c, df_pr_l)
+    else:
+        df_prior = df_pr_c
+
+    var_post = var_sand.copy()
+    df_post = df_eff.copy()
+    post = (df_eff * var_sand + df_prior * prior_ratio * model_prior) / np.maximum(df_eff + df_prior, 1e-12)
+    var_post[eb_apply] = post[eb_apply]
+    df_post[eb_apply] = df_eff[eb_apply] + df_prior[eb_apply]
+    return var_post, df_post, float(d0_c_cap), float(s02_c), df_prior
+
+
+def _equilibrate_design_for_work(X_arr: np.ndarray, C_arr: np.ndarray):
+    """Exact basis transformation & per-row estimability matching _fit_python_nb (GL(P)-invariant)."""
+    N, F = X_arr.shape
+    X_w, _, implicit = explicit_intercept(X_arr, np.zeros(F))
+    C_2d = C_arr.reshape(1, -1).copy() if C_arr.ndim == 1 else C_arr.copy()
+    if implicit is not None:
+        C_rows = []
+        for r in range(C_2d.shape[0]):
+            _, cr, _ = explicit_intercept(X_arr, C_2d[r].copy())
+            C_rows.append(cr)
+        C_2d = np.vstack(C_rows)
+    lo, hi = X_w.min(axis=0), X_w.max(axis=0)
+    const = np.flatnonzero((lo == hi) & (lo != 0.0))
+    if const.size:
+        intercept = const[0]
+        # Opposite-sign extremes may have no representable range. Equilibrate
+        # those columns about zero instead of forming an infinite shear.
+        with np.errstate(over="ignore"):
+            shift = np.where((hi > lo) & np.isfinite(hi - lo), lo, 0.)
+            ratio = shift / X_w[0, intercept]
+            ratio[~np.isfinite(ratio)] = 0.
+            shift[ratio == 0.] = 0.
+            X_w = X_w - shift
+            C_2d = C_2d - C_2d[:, intercept : intercept + 1] * ratio[None, :]
+    col_scale = np.max(np.abs(X_w), axis=0)
+    col_scale[col_scale == 0.0] = 1.0
+    X_w = X_w / col_scale
+    C_2d = C_2d / col_scale[None, :]
+    Q, transform = predictor_basis(X_w)
+    _, sv, vt = np.linalg.svd(X_w, full_matrices=N < F)
+    rank_x = int(np.count_nonzero(sv > sv.max(initial=0.0) * np.finfo(float).eps * max(N, F)))
+    row_est = np.all(np.isfinite(C_2d), axis=1)
+    if rank_x < F:
+        null_v = vt[rank_x:].T
+        for r in range(C_2d.shape[0]):
+            if not row_est[r]:
+                continue
+            peak = float(np.max(np.abs(C_2d[r])))
+            row = C_2d[r] / peak if peak else C_2d[r]
+            if peak == 0.0 or np.linalg.norm(row @ null_v) > 1e-8 * np.linalg.norm(row):
+                row_est[r] = False
+    C_q = np.stack([row @ transform for row in np.where(np.isfinite(C_2d), C_2d, 0.0)])
+    return Q, C_q, rank_x, row_est, vt[0]
+
+
+def _snap_dyadic(value: float) -> float:
+    """Round once after either raw leverage backend, before any tier decisions."""
+    return float(np.ldexp(np.rint(np.ldexp(value, 30)), -30))
+
+
+def _tier_icc_resolver(Y, X, O, Q, clusters, c_huber, fast_moments, backend):
+    """Reuse the between-donor pilot. Saturated donor means need direction-specific ICC."""
+    if clusters is None:
+        return lambda c, cq: (None, (0.0, None))
+    _, inv, sizes = np.unique(clusters, return_inverse=True, return_counts=True)
+    if sizes.max() <= 1.5 * sizes.min():
+        return lambda c, cq: (None, (0.0, None))
+    from .native_backend import native_available
+
+    native = backend != "python" and native_available()
+    hm = _fit_moments(c_huber, native if fast_moments is None else fast_moments, use_native=native)
+    order = np.argsort(inv, kind="stable")
+    means = np.add.reduceat(Q[order], np.r_[0, sizes.cumsum()[:-1]], axis=0) / sizes[:, None]
+    saturated = len(sizes) <= np.linalg.matrix_rank(means)
+    within = Q - means[inv]
+    total_gram, within_gram = Q.T @ Q, within.T @ within
+    between = None
+
+    def resolve(c, cq):
+        nonlocal between
+        if not saturated:
+            if _within_cluster_contrast_info_ratio_from_grams(total_gram, within_gram, cq) > 0.05:
+                return True, (0.0, None)
+            if between is None:
+                between = _estimate_working_exchangeable_weights(
+                    Y, X, O, c, inv, len(sizes), sizes, c_huber, hm
+                )
+            return False, between
+        rho, weights = _estimate_working_exchangeable_weights(
+            Y, X, O, c, inv, len(sizes), sizes, c_huber, hm
+        )
+        rho = _snap_dyadic(rho)
+        if weights is not None:
+            weights = 1.0 / (1.0 + (sizes[inv] - 1.0) * rho)
+            weights /= weights.mean()
+        return rho, (rho, weights)
+
+    return resolve
+
+
+def _neutral_fit(G, N, F):
+    return dict(
+        beta=np.zeros((G, F)), phi_group=np.full((G, 1), 0.1), sample_weights=np.ones(N),
+        lfc_log2=np.zeros(G), se_log2=np.full(G, 1e6), se_model_log2=np.full(G, 1e6),
+        t_stat=np.zeros(G), df_eff=np.ones(G), p_raw=np.ones(G), testable=np.zeros(G, bool),
+        is_separated=np.zeros(G, bool), converged=np.ones(G, bool),
+        firth_converged=np.ones(G, bool), n_iter=np.zeros(G, np.int64),
+    )
+
+
+def _expand_tier_rows(fit, keep, invalid):
+    """Restore masked rows without changing the arithmetic on the fitted panel."""
+    for key, fill in (
+        ("beta", 0.), ("lfc_log2", 0.), ("se_log2", 1e6), ("se_model_log2", 1e6),
+        ("t_stat", 0.), ("df_eff", 1.), ("p_raw", 1.), ("phi_group", .1),
+        ("phi_raw_group", .1), ("converged", True), ("firth_converged", True),
+        ("testable", False), ("is_separated", False), ("n_iter", 0),
+    ):
+        if fit.get(key) is None:
+            continue
+        a = fit[key]
+        full = np.full((invalid.size,) + a.shape[1:], fill, dtype=a.dtype)
+        full[keep] = a
+        if a.dtype.kind == "f":
+            full[invalid] = np.nan
+        elif key in ("converged", "firth_converged"):
+            full[invalid] = False
+        fit[key] = full
+    for key in ("mu", "phi_mat"):
+        if fit.get(key) is not None:
+            a = fit[key]
+            full = np.full((invalid.size, a.shape[1]), np.nan)
+            full[keep] = a
+            fit[key] = full
+    if fit.get("matrix_eb_info") is not None:
+        info = fit["matrix_eb_info"]
+        for key, fill in (("nu0_gene", 0.), ("omega0", 1.)):
+            if info.get(key) is not None:
+                a = np.asarray(info[key])
+                full = np.full((invalid.size,) + a.shape[1:], fill)
+                full[keep] = a
+                info[key] = full
+    if "_eb_replay" in fit:
+        fit["_eb_replay"]["rows"] = keep
+
+
+_CONTRAST_FIELDS = ("lfc_log2", "se_log2", "t_stat", "df_eff", "p_raw", "testable")
+
+
+def run_robust_eb_multicontrast(
+    counts: np.ndarray,
+    X: np.ndarray,
+    contrasts: np.ndarray,
+    log_offset: np.ndarray,
+    *,
+    groups: np.ndarray | str | None = None,
+    clusters: np.ndarray | None = None,
+    c_huber: float = 1.8,
+    use_sample_weights: bool = True,
+    eb_small_n_threshold: float = 30.0,
+    allow_underdispersion: bool = False,
+    max_iter: int = 50,
+    tol: float = 1e-6,
+    fast_moments: bool = True,
+    n_threads: int = 0,
+    backend: str = "auto",
+    eb_mode: str = "robust_two_sided",
+) -> dict[str, Any]:
+    """Partition estimable contrasts by their actual fitting parameters, then evaluate singly."""
+    _validate_fit_params(c_huber=c_huber, max_iter=max_iter, n_threads=n_threads)
+    if eb_mode not in ("robust_two_sided", "upward_safe", "two_sided", "matrix_eb"):
+        raise ValueError(f"Unknown eb_mode {eb_mode!r}.")
+    if backend not in ("native", "python", "cpp", "auto"):
+        raise ValueError(f"Unknown backend {backend!r}.")
+    Y = np.asarray(counts, dtype=np.float64)
+    X_in = np.asarray(X, dtype=np.float64)
+    C_orig = np.asarray(contrasts, dtype=np.float64)
+    if C_orig.ndim == 1:
+        C_orig = C_orig.reshape(1, -1)
+    G, N = Y.shape
+    F = X_in.shape[1]
+    Q_cnt = C_orig.shape[0]
+    if not Q_cnt or C_orig.shape != (Q_cnt, F) or X_in.shape[0] != N or not F:
+        raise ValueError("The design and contrasts must match counts.")
+    if groups is not None:
+        explicit, _, _ = _resolve_groups_arg(groups, X_in, C_orig, c_huber)
+        if explicit is not None and explicit.shape != (N,):
+            raise ValueError(f"groups must have shape ({N},).")
+    off = np.asarray(log_offset, dtype=np.float64)
+    if off.shape not in ((N,), (G, N)):
+        raise ValueError("Offsets must match counts or have one value per sample.")
+    O = np.broadcast_to(off, (G, N))
+    if clusters is not None:
+        clusters = _validate_unit_ids(clusters, "clusters")
+        if np.shape(clusters) != (N,):
+            raise ValueError(f"clusters must have shape ({N},).")
+        if len(np.unique(clusters)) < 2:
+            raise ValueError("clusters must contain at least 2 unique clusters (got P < 2).")
+
+    # 1. Exact nilpotent origin detachment (matches fit_huber_nb_glm & run_multicontrast_cr2)
+    origin_det = _detach_large_origin(X_in)
+    if origin_det is not None:
+        X_sh, s_orig, u_orig = origin_det
+        with np.errstate(over="ignore", invalid="ignore"):
+            C_sh = np.stack([_shift_contrast_for_origin(c, s_orig, u_orig) for c in C_orig])
+        # An unrepresentable shifted row cannot veto detachment for other rows.
+        C_sh[~np.all(np.isfinite(C_sh), axis=1)] = 0.
+        if np.all(np.isfinite(X_sh)):
+            mc_sh = run_robust_eb_multicontrast(
+                counts=Y, X=X_sh, contrasts=C_sh, log_offset=off,
+                groups=groups, clusters=clusters, c_huber=c_huber,
+                use_sample_weights=use_sample_weights,
+                eb_small_n_threshold=eb_small_n_threshold,
+                allow_underdispersion=allow_underdispersion,
+                max_iter=max_iter, tol=tol, fast_moments=fast_moments,
+                eb_mode=eb_mode, n_threads=n_threads, backend=backend,
+            )
+            for fd in [mc_sh["fit"], *mc_sh["fits"]]:
+                b_sh = np.asarray(fd["beta"], dtype=np.float64).copy()
+                fd["_origin_shift"] = (s_orig, u_orig, b_sh)
+                fd["beta"] = _restore_origin_shifted_beta(b_sh, s_orig, u_orig, X_sh)
+            return mc_sh
+
+    # 2. Exact whole-panel copy reduction BEFORE auto-group inference (matches fit_huber_nb_glm)
+    if clusters is not None and G > 0:
+        cl_u_mc, _ = np.unique(clusters, return_inverse=True)
+        if 2 <= len(cl_u_mc) < N:
+            from ._nb_copies import _classes, _selection
+
+            g_exp = None if (groups is None or isinstance(groups, str)) else _validate_unit_ids(groups, "groups")
+            fields_mc = [clusters, X_in] if g_exp is None else [clusters, X_in, g_exp]
+            design_ids_mc = _classes(fields_mc)
+            if int(np.gcd.reduce(np.bincount(design_ids_mc))) > 1:
+                inv_mc = ~np.all(np.isfinite(Y) & (Y >= 0.0) & np.isfinite(O), axis=1)
+                joint_mc = design_ids_mc
+                for g_i in np.flatnonzero(~inv_mc):
+                    joint_mc = _classes((joint_mc, O[g_i], Y[g_i]))
+                    if int(np.gcd.reduce(np.bincount(joint_mc))) == 1:
+                        break
+                keep_u, expand_u = _selection(joint_mc)
+                if keep_u is not None:
+                    Y_u = np.ascontiguousarray(Y[:, keep_u])
+                    O_u = np.ascontiguousarray(off[..., keep_u])
+                    if np.any(inv_mc):
+                        Y_u = Y_u.copy()
+                        Y_u[inv_mc, 0] = np.nan
+                    g_rec: Any = "pooled" if isinstance(groups, str) else (None if g_exp is None else np.asarray(g_exp)[keep_u])
+                    mc_u = run_robust_eb_multicontrast(
+                        counts=Y_u, X=X_in[keep_u], contrasts=C_orig, log_offset=O_u,
+                        groups=g_rec, clusters=np.asarray(clusters)[keep_u], c_huber=c_huber,
+                        use_sample_weights=use_sample_weights,
+                        eb_small_n_threshold=eb_small_n_threshold,
+                        allow_underdispersion=allow_underdispersion,
+                        max_iter=max_iter, tol=tol, fast_moments=fast_moments,
+                        eb_mode=eb_mode, n_threads=n_threads, backend=backend,
+                    )
+                    for fd in [mc_u["fit"], *mc_u["fits"]]:
+                        if "sample_weights" in fd and fd["sample_weights"] is not None:
+                            fd["sample_weights"] = fd["sample_weights"][..., expand_u]
+                        if "cluster_weights" in fd and fd["cluster_weights"] is not None:
+                            fd["cluster_weights"] = fd["cluster_weights"][..., expand_u]
+                        if "mu" in fd and fd["mu"] is not None:
+                            fd["mu"] = fd["mu"][..., expand_u]
+                        if "phi_mat" in fd and fd["phi_mat"] is not None:
+                            fd["phi_mat"] = fd["phi_mat"][..., expand_u]
+                        if "groups_effective" in fd and fd["groups_effective"] is not None:
+                            fd["groups_effective"] = np.asarray(fd["groups_effective"], dtype=np.int64)[expand_u]
+                        fd["_copy_keep"] = np.asarray(keep_u, dtype=np.int64).copy()
+                        fd["_copy_expand"] = np.asarray(expand_u, dtype=np.int64).copy()
+                    return mc_u
+
+    # Normalize singleton clusters to unclustered HC2 (matching _fit_python_nb & fit_huber_nb_glm)
+    cl_eff = clusters
+    if cl_eff is not None and len(np.unique(cl_eff)) == N:
+        cl_eff = None
+
+    invalid = ~np.all(np.isfinite(Y) & (Y >= 0.) & np.isfinite(O), axis=1)
+    finite_zero = ~invalid & np.all(Y == 0., axis=1)
+    keep = np.flatnonzero(~(invalid | finite_zero))
+    if keep.size != G:
+        Y = np.ascontiguousarray(Y[keep])
+        off = off if off.ndim == 1 else np.ascontiguousarray(off[keep])
+        O = np.broadcast_to(off, Y.shape)
+
+    X_work, C_raw, rank_x, estimable, c_canon = _equilibrate_design_for_work(X_in, C_orig)
+    scales = np.max(np.abs(C_raw), axis=1)
+    valid = estimable & np.isfinite(scales) & (scales > 0.)
+    resolve_icc = _tier_icc_resolver(Y, X_in, O, X_work, cl_eff, c_huber, fast_moments, backend)
+    tiers = {}
+    tier_ids = np.full(Q_cnt, -1, dtype=np.int64)
+    fits = [None] * Q_cnt
+    for r in np.flatnonzero(valid):
+        c = C_orig[r:r+1]
+        h = _contrast_effective_arm_leverage(X_in, c, snap=True)
+        sw = bool(use_sample_weights) and not (cl_eff is None and h > 1.0 / 6.25)
+        cutoff = float(c_huber)
+        if eb_mode == "robust_two_sided" and cl_eff is None and math.isfinite(cutoff):
+            cutoff /= 1.0 - min(h, 0.5)
+        grp, _, _ = _resolve_groups_arg(groups, X_in, c, c_huber)
+        if grp is not None:
+            grp = np.unique(grp, return_inverse=True)[1].astype(np.int64)
+        icc_key, pilot = resolve_icc(c, C_raw[r:r+1])
+        key = (sw, np.float64(cutoff).tobytes(), None if grp is None else grp.tobytes(), icc_key)
+        if key not in tiers:
+            tiers[key] = (len(tiers), [], cutoff, grp, pilot)
+        tier_id, indices, *_ = tiers[key]
+        indices.append(r)
+        tier_ids[r] = tier_id
+
+    for (sw, *_), (_, indices, cutoff, grp, pilot) in tiers.items():
+        options = dict(groups="pooled" if grp is None else grp, clusters=cl_eff,
+                       c_huber=cutoff, use_sample_weights=sw, max_iter=max_iter, tol=tol,
+                       allow_underdispersion=allow_underdispersion, n_threads=n_threads,
+                       fast_moments=fast_moments, backend=backend)
+        shared = fit_huber_nb_glm(
+            Y, X_in, off, c_canon, **options, eb_small_n_threshold=0., eb_mode="upward_safe",
+            _tier_pilot=pilot, _origin_detached=True,
+        )
+        shared["c_huber_effective"] = cutoff
+        shared["use_sample_weights_effective"] = sw
+        layouts = _tier_copy_layouts(Y, X_in, O, grp, cl_eff, shared)
+        log_cache = {}
+        sep_cache = {}
+        evaluated = {}
+        for r in indices:
+            row_key = C_orig[r].tobytes()
+            if row_key not in evaluated:
+                args = (Y, X_in, off, C_orig[r], X_work, C_raw[r] / scales[r], scales[r],
+                        rank_x, shared, grp, cl_eff, cutoff, eb_small_n_threshold,
+                        allow_underdispersion, fast_moments, n_threads, backend)
+                if layouts:
+                    stats = _evaluate_copy_layouts(layouts, *args, eb_mode)
+                else:
+                    stats = _evaluate_tier_contrast(*args, log_cache, sep_cache, eb_mode)
+                if groups is None and grp is None and np.isfinite(c_huber) and len(Y):
+                    mu = np.exp(np.clip(O + shared["beta"] @ X_in.T, -20., 40.))
+                    _warn_continuous_heteroskedasticity(
+                        Y, mu, np.broadcast_to(shared["phi_group"], Y.shape), X_in,
+                        C_orig[r:r+1], stats["testable"], shared["converged"], c_huber,
+                    )
+                if keep.size != G:
+                    _expand_tier_rows(stats, keep, invalid)
+                evaluated[row_key] = stats
+        if keep.size != G:
+            _expand_tier_rows(shared, keep, invalid)
+        for r in indices:
+            fits[r] = {**shared, **evaluated[C_orig[r].tobytes()]}
+
+    for r in np.flatnonzero(~valid):
+        neutral = _neutral_fit(len(keep), N, F)
+        if keep.size != G:
+            _expand_tier_rows(neutral, keep, invalid)
+        fits[r] = neutral
+    first = int(np.argmax(valid))
+    shared_fit = dict(fits[first], tier_count=len(tiers), contrast_tier_ids=tier_ids)
+    return {
+        "fit": shared_fit, "fits": fits,
+        **{"contrast_" + k: np.column_stack([f[k] for f in fits]) for k in _CONTRAST_FIELDS},
+    }
+
+
+def _moderate_sandwich(
+    Y, X, O, contrast, mu, phi_group, grp_inv, sw_hw, clusters, P, eb_apply,
+    var_sand, model_var_raw, df_eff, mean_mu, poisson_var, eb_mode, eb_small_n_threshold,
+    allow_underdispersion, *, pool=None, z_scores=None, max_cl_lev=None, log_cache=None, replay=None,
+):
+    """Moderate one contrast in its own replication stratum, then apply the count floor."""
+    G, N = Y.shape
+    F = X.shape[1]
+    diag_idx = np.arange(F)
+    design_load = np.linalg.pinv(X).T @ contrast
+    load_energy = float(design_load @ design_load)
+    # Kish support on each side is the actual arm size in a two-arm design.
+    support = [a.sum()**2 / (a @ a) for a in (np.maximum(design_load, 0),
+               np.maximum(-design_load, 0)) if a @ a > load_energy * 1e-12]
+    small_arm = min(support, default=float(N))
+    asymmetric = small_arm <= 3.000001 and max(support, default=0) > small_arm * (1.5 + 1e-9)
+
+    n_apply = int(np.sum(eb_apply))
+    med_df = float(np.median(df_eff[eb_apply])) if n_apply else 1.0
+    model_prior = model_var_raw.copy()
+    if clusters is None and n_apply > 1 and med_df < eb_small_n_threshold:
+        abundance = np.log1p(mean_mu[eb_apply])
+        bins = min(10, max(1, n_apply // 50))
+        edges = np.quantile(abundance, np.arange(1, bins) / bins)
+        strata = np.searchsorted(edges, np.log1p(mean_mu))
+        for j in range(bins):
+            rows = eb_apply & (strata == j)
+            if not rows.any():
+                continue
+            trend = np.median(phi_group[rows], axis=0)
+            w = sw_hw * mu[rows] / (1 + trend[grp_inv] * mu[rows])
+            gram = np.einsum("gn,ni,nj->gij", w, X, X)
+            gram[:, diag_idx, diag_idx] += 1e-8
+            model_prior[rows] = np.linalg.solve(gram, np.broadcast_to(contrast, (rows.sum(), F))[..., None])[..., 0] @ contrast
+    ratio_sm = var_sand / np.maximum(model_prior, 1e-18)
+    if clusters is not None:
+        ratio_sm = np.clip(ratio_sm, 1e-4, 1e4)
+    if pool is not None:
+        ratio_sm, model_prior = pool(ratio_sm, model_prior)
+    eb_fit = eb_apply.copy()
+    if n_apply > 20:
+        eb_fit &= (ratio_sm > 1e-3) & (ratio_sm < 1e3)
+        if int(np.sum(eb_fit)) < 2:
+            eb_fit = eb_apply.copy()
+
+    var_final = var_sand.copy()
+    df_post = df_eff.copy()
+    eb_ran = False
+    eb_d0 = 0.0
+    K_grp = phi_group.shape[1]
+    typical_phi_k = np.zeros(K_grp, dtype=np.float64)
+    two_sided_eb = (eb_mode == "two_sided")
+    robust_two_sided_eb = (eb_mode == "robust_two_sided")
+    matrix_eb_active = (eb_mode == "matrix_eb")
+    matrix_eb_info: dict[str, object] | None = None
+
+    # Smooth energy-weighted effective arm size per dispersion group (zero cutoff discontinuity)
+    dl_pos = np.maximum(design_load, 0.0)
+    dl_neg = np.maximum(-design_load, 0.0)
+    total_pos_e = float(dl_pos @ dl_pos)
+    total_neg_e = float(dl_neg @ dl_neg)
+    side_thresh = 1e-12 * load_energy
+    arm_eff = np.full(K_grp, np.inf, dtype=np.float64)
+    for k_idx in range(K_grp):
+        km = (grp_inv == k_idx)
+        if not np.any(km):
+            continue
+        dp = dl_pos[km]
+        dn = dl_neg[km]
+        ep = float(dp @ dp)
+        en = float(dn @ dn)
+        ak = np.inf
+        if ep > 0.0 and total_pos_e > side_thresh:
+            share = ep / total_pos_e
+            ak = min(ak, (float(dp.sum()) ** 2) / (ep * share))
+        if en > 0.0 and total_neg_e > side_thresh:
+            share = en / total_neg_e
+            ak = min(ak, (float(dn.sum()) ** 2) / (en * share))
+        arm_eff[k_idx] = ak
+    if not np.any(np.isfinite(arm_eff)):
+        arm_eff[:] = small_arm
+
+    gene_shape = np.full(G, np.inf, dtype=np.float64)
+    for k_idx in range(K_grp):
+        if np.isfinite(arm_eff[k_idx]):
+            gene_shape = np.minimum(gene_shape, arm_eff[k_idx] / np.maximum(phi_group[:, k_idx], 1e-4))
+    gene_shape = np.where(np.isfinite(gene_shape), gene_shape, small_arm / 0.1)
+    typ_shape = small_arm / 0.1
+
+    if med_df < eb_small_n_threshold and int(np.sum(eb_fit)) > 1:
+        eb_ran = True
+        typ_shape = np.inf
+        for k_idx in range(K_grp):
+            typical_phi_k[k_idx] = float(np.median(phi_group[eb_fit, k_idx]))
+            if np.isfinite(arm_eff[k_idx]):
+                typ_shape = min(typ_shape, arm_eff[k_idx] / max(typical_phi_k[k_idx], 1e-4))
+        if not np.isfinite(typ_shape):
+            typ_shape = small_arm / 0.1
+
+        if matrix_eb_active:
+            from .multicontrast import matrix_eb_cr2
+
+            meb = matrix_eb_cr2(
+                var_sand,
+                model_var_raw,
+                df_eff,
+                mean_abundance=mean_mu,
+                cluster_scores=z_scores,
+                eb_mask=eb_apply,
+                n_clusters=P if clusters is not None else None,
+                max_cluster_leverage=(max_cl_lev if clusters is not None else None),
+            )
+            var_final[eb_apply] = np.asarray(meb["V_post"], dtype=np.float64)[eb_apply]
+            df_post[eb_apply] = np.asarray(meb["eta_post"], dtype=np.float64)[eb_apply]
+            eb_d0 = float(meb["nu0_eff"])
+            matrix_eb_info = {
+                "nu0_raw": float(meb["nu0_raw"]),
+                "nu_max": float(meb["nu_max"]),
+                "nu0_eff": float(meb["nu0_eff"]),
+                "g_eff": float(meb["g_eff"]),
+                "g_eff_star": float(meb["g_eff_star"]),
+                "pr_ratio": float(meb["pr_ratio"]),
+                "nu0_gene": meb["nu0_gene"],
+                "omega0": meb["omega0"],
+            }
+        elif robust_two_sided_eb:
+            v_post_r, df_post_r, eb_d0, _, _ = _robust_two_sided_eb_posterior(
+                var_sand,
+                model_prior,
+                df_eff,
+                eb_apply,
+                mean_mu,
+                Y=Y,
+                X=X,
+                off=O,
+                clusters=clusters, log_cache=log_cache, replay=replay,
+            )
+            var_final[eb_apply] = v_post_r[eb_apply]
+            df_post[eb_apply] = df_post_r[eb_apply]
+        else:
+            eb_d0, eb_prior_ratio, _ = smyth_eb_parameters(ratio_sm[eb_fit], df_eff[eb_fit], 0.01, 100.0)
+            prior_ratio = np.full(G, eb_prior_ratio)
+            if clusters is not None:
+                # Between-donor variation scales differently with abundance from
+                # within-cell model variance. Fit the ratio in abundance strata.
+                n_bins = min(10, max(1, int(eb_fit.sum()) // 50))
+                edges = np.quantile(mean_mu[eb_fit], np.arange(1, n_bins) / n_bins)
+                strata = np.searchsorted(edges, mean_mu)
+                for j in range(n_bins):
+                    train = eb_fit & (strata == j)
+                    if train.sum() >= 2:
+                        prior_ratio[strata == j] = smyth_eb_parameters(ratio_sm[train], df_eff[train])[1]
+
+            if two_sided_eb:
+                prior_df = min(eb_d0, 50.0)
+                posterior = (df_eff * var_sand + prior_df * prior_ratio * model_prior) / (df_eff + prior_df)
+                var_final[eb_apply] = posterior[eb_apply]
+                df_post[eb_apply] = df_eff[eb_apply] + prior_df
+            elif clusters is not None:
+                prior_df = min(eb_d0, 50.0, typ_shape)
+                weight = np.minimum(df_eff, prior_df)
+                posterior = (df_eff * var_sand + weight * prior_ratio * model_prior) / (df_eff + weight)
+                var_final[eb_apply] = np.maximum(var_sand[eb_apply], posterior[eb_apply])
+            else:
+                # Log-Gamma(k) excess kurtosis ~ 2/k matches Student-t df = 4 + 3*k;
+                # retain Behrens-Fisher small-arm guard on asymmetric / severely heteroskedastic genes
+                # without starving balanced/multi-arm designs or crushing df_post below measured df_eff.
+                prior_df = min(eb_d0, 50.0, 4.0 + 3.0 * typ_shape)
+                limited = (small_arm <= 3.000001) | (df_eff < small_arm - 1.0 - 1e-6)
+                cap_gene = np.minimum(prior_df, 4.0 + 3.0 * gene_shape)
+                weight = np.where(limited, np.minimum(1.0, cap_gene), cap_gene)
+                posterior = (df_eff * var_sand + weight * prior_ratio * model_prior) / (df_eff + weight)
+                var_final[eb_apply] = np.maximum(var_sand[eb_apply], posterior[eb_apply])
+                effective = np.where(posterior >= var_sand, weight,
+                                     np.minimum(weight, df_eff * posterior / np.maximum(var_sand, 1e-18)))
+                shape_eff = np.minimum(gene_shape, typ_shape)
+                df_post[eb_apply] += np.minimum(effective, 4.0 + 3.0 * shape_eff)[eb_apply]
+                if asymmetric:
+                    df_post[eb_apply] = np.minimum(df_post[eb_apply], np.maximum(df_eff[eb_apply], small_arm))
+    var_final = np.maximum(var_final, (0.05 * poisson_var) if allow_underdispersion else poisson_var)
+
+    if clusters is None:
+        ref_20 = 20.0 * float(trigamma(20.0))
+        use_kurtosis_bound = eb_ran or (n_apply > 1 and med_df >= 20.0)
+        if not ((two_sided_eb or robust_two_sided_eb) and eb_ran):
+            if use_kurtosis_bound:
+                shape = np.maximum(np.minimum(gene_shape, typ_shape) if eb_ran else gene_shape, 0.25)
+                small = shape < 20.
+                if np.any(small):
+                    k = shape[small]
+                    var_final[small] *= np.maximum(1., k * trigamma(k) / ref_20)
+                    df_post[small] = np.minimum(df_post[small], 4.0 + 3.0 * k)
+            else:
+                cv2 = np.zeros(G, dtype=np.float64)
+                for k_idx in range(K_grp):
+                    km = (grp_inv == k_idx)
+                    if np.any(km) and np.isfinite(arm_eff[k_idx]) and arm_eff[k_idx] > 0.0:
+                        mu_k = np.mean(mu[:, km], axis=1)
+                        w_k = small_arm / arm_eff[k_idx]
+                        cv2 = np.maximum(cv2, w_k * (1.0 / np.maximum(mu_k, 1e-4) + phi_group[:, k_idx]))
+                shape = np.maximum(max(small_arm - 1.0, 1.0) / np.maximum(cv2, 1e-4), 0.25)
+                small = shape < 20.
+                if np.any(small):
+                    k = shape[small]
+                    var_final[small] *= np.maximum(1., k * trigamma(k) / ref_20)
+                    df_post[small] = np.minimum(df_post[small], np.maximum(1., k))
+
+    sep_info = eb_d0, eb_ran, typical_phi_k, arm_eff, small_arm, asymmetric
+    return var_final, df_post, matrix_eb_info, sep_info
+
+
+def _tier_copy_layouts(Y, X, O, groups, clusters, fit):
+    """Freeze the retained samples for each gene using the tier's final weights."""
+    if clusters is None or fit.get("cluster_weights") is not None or not len(Y):
+        return None
+    from ._nb_copies import _classes, _selection
+
+    fields = [clusters, X] if groups is None else [clusters, X, groups]
+    design = _classes(fields)
+    if (np.gcd.reduce(np.bincount(design)) == 1 or
+            not _has_per_gene_exact_copies(Y, O, design, clusters)):
+        return None
+    strata = _classes((design, fit["sample_weights"]))
+    layouts = {}
+    for g in range(len(Y)):
+        idx, _ = _selection(_classes((strata, O[g], Y[g])))
+        key = None if idx is None else idx.tobytes()
+        if key not in layouts:
+            layouts[key] = (np.arange(Y.shape[1]) if idx is None else idx, [], {}, {})
+        layouts[key][1].append(g)
+    if len(layouts) == 1 and None in layouts:
+        return None
+    return layouts.values()
+
+
+def _evaluate_copy_layouts(layouts, Y, X, off, c, Q, cq, scale, rank, fit, groups, clusters,
+                           cutoff, threshold, allow_underdispersion, fast, threads, backend, mode):
+    """Pool the sandwich and model prior in gene order without re-running IRLS."""
+    from ._nb_copies import _Captured, _PopulationFit
+
+    history = []
+    merged = {}
+    n_units = len(np.unique(clusters))
+    while True:
+        collected = []
+        for idx, rows, log_local, sep_local in layouts:
+            pool = _PopulationFit(history, collected, rows)
+            local = dict(fit, sample_weights=fit["sample_weights"][idx])
+            units = clusters[idx] if len(idx) > n_units else None
+            try:
+                result = _evaluate_tier_contrast(
+                    np.ascontiguousarray(Y[:, idx]), X[idx], off[..., idx], c, Q[idx], cq,
+                    scale, rank, local, None if groups is None else groups[idx], units,
+                    cutoff, threshold, allow_underdispersion, fast, threads, backend,
+                    log_local, sep_local, mode, pool=pool,
+                )
+            except _Captured:
+                continue
+            for key in (*_CONTRAST_FIELDS, "se_model_log2"):
+                if key not in merged:
+                    merged[key] = np.empty_like(result[key])
+                merged[key][rows] = result[key][rows]
+            if "_eb_replay" in result:
+                replay = merged.setdefault("_eb_replay", {"layouts": {}})
+                replay["layouts"].update(dict.fromkeys(rows, result["_eb_replay"]))
+            if "matrix_eb_info" in result:
+                merged["matrix_eb_info"] = result["matrix_eb_info"]
+        if not collected:
+            return merged
+        history.append(collected)
+
+
+def _evaluate_tier_contrast(
+    Y, X_in, off, c, X_work, cr_w, cs_r, rank_x, shared_fit, groups_eff, cl_eff,
+    c_huber_eff, eb_small_n_threshold, allow_underdispersion, fast_moments,
+    n_threads, backend, log_cache, sep_cache, eb_mode, *, pool=None,
+):
+    """One row per native or Python call fixes the reduction order for any contrast set."""
+    G, N = Y.shape
+    F = X_in.shape[1]
+    O = np.broadcast_to(off, Y.shape)
+    beta_orig = np.asarray(shared_fit["beta"], dtype=np.float64)
+    phi_group = np.asarray(shared_fit["phi_group"], dtype=np.float64)
+    phi_raw_group = shared_fit.get("phi_raw_group")
+    sample_w = np.asarray(shared_fit["sample_weights"], dtype=np.float64).reshape(-1)
+    conv_g = np.asarray(shared_fit["converged"], dtype=bool)
+    is_sep_g = np.asarray(shared_fit.get("is_separated", np.zeros(G, dtype=bool)), dtype=bool)
+    cl_w = shared_fit.get("cluster_weights")
+    cl_rho = float(shared_fit.get("cluster_rho", 0.0))
+
+    Y_safe, O_safe = Y, O
+    beta_safe = np.where(np.isfinite(beta_orig), beta_orig, 0.0)
+    phi_safe = np.where(np.isfinite(phi_group), phi_group, 0.1)
+    phi_raw_safe = (
+        np.where(np.isfinite(phi_raw_group), phi_raw_group, 0.1)
+        if phi_raw_group is not None
+        else phi_safe
+    )
+    grp_inv = (
+        np.zeros(N, dtype=np.int64)
+        if groups_eff is None
+        else np.unique(groups_eff, return_inverse=True)[1].astype(np.int64)
+    )
+    beta_work = ((beta_safe @ X_in.T) @ X_work) / float(N)
+
+    h_w = _mallows_leverage_weights(X_work)
+    hw_eff = h_w if cl_w is None else (h_w * np.asarray(cl_w, dtype=np.float64).reshape(-1))
+    sw_hw = sample_w * hw_eff
+    nnz_g = np.sum(Y_safe > 0.0, axis=1)
+    if cl_eff is not None:
+        _, cl_inv_mc = np.unique(cl_eff, return_inverse=True)
+        P_mc = int(np.max(cl_inv_mc)) + 1
+        ord_c = np.argsort(cl_inv_mc, kind="stable")
+        st_c = np.r_[0, np.flatnonzero(np.diff(cl_inv_mc[ord_c])) + 1]
+        nnz_g = np.logical_or.reduceat(Y_safe[:, ord_c] > 0.0, st_c, axis=1).sum(axis=1)
+    else:
+        cl_inv_mc = None
+        P_mc = N
+    valid_gene = nnz_g >= 2
+
+    use_nat = False
+    if backend in ("auto", "native", "cpp"):
+        from .native_backend import eval_multicontrast_1d_native, native_multicontrast_1d_available
+
+        if native_multicontrast_1d_available(backend):
+            use_nat = True
+
+    z_scores, max_cl_lev = None, None
+    cached = pool is not None and pool.cached()
+    if cached:
+        vs_r, mv_r, df_r, pv_r, rep_r, mean_mu, within_range, *extra = pool()
+        if extra:
+            z_scores, max_cl_lev = extra
+    elif use_nat and eb_mode != "matrix_eb":
+        # Schur evaluates the raw basis directly. It needs the same contrast
+        # normalisation as the dense path before the common back-transform.
+        with np.errstate(over="ignore"):
+            raw_unit = c[None, :] / cs_r
+        schur = F > 16 and cl_eff is None and np.isfinite(raw_unit).all()
+        ev = eval_multicontrast_1d_native(
+            counts=Y_safe,
+            X_work=X_work,
+            log_offset=O_safe,
+            beta_work=beta_work,
+            phi_group=phi_safe,
+            sw_hw=sw_hw,
+            contrasts_work=cr_w[None, :],
+            phi_raw_group=phi_raw_safe,
+            obs_weights=cl_w,
+            groups=groups_eff,
+            clusters=cl_eff,
+            gene_mask=valid_gene & (~is_sep_g),
+            X_raw=X_in if schur else None,
+            contrasts_raw=raw_unit if schur else None,
+            rank_x=rank_x,
+            c_huber=c_huber_eff,
+            fast_moments=True if fast_moments is None else bool(fast_moments),
+            n_threads=n_threads,
+            backend=backend,
+        )
+        vs_r, mv_r, df_r, pv_r, rep_r = (
+            ev[k][:, 0].copy() for k in ("var_sand", "model_var", "df_eff", "poisson_var", "cluster_replicated")
+        )
+        mean_mu, within_range = ev["mean_mu"], ev["within_range"]
+    else:
+        # Exact Python fallback using _sandwich_inputs per contrast
+        hm = _fit_moments(c_huber_eff, bool(fast_moments), use_native=False)
+        dm = _fit_moments(2.5, bool(fast_moments), use_native=False)
+        mu_p = np.exp(np.clip(O_safe + beta_work @ X_work.T, -20.0, 40.0))
+        poisson_info_p = np.einsum("gn,ni,nj->gij", mu_p, X_work, X_work)
+        pinfo_inv_p = np.linalg.pinv(poisson_info_p, hermitian=True)
+        units = np.arange(N) if cl_eff is None else cl_eff
+        drep = _check_design_cluster_replicated(X_work, cr_w, units)
+        if cl_inv_mc is not None and drep:
+            drep = _check_cluster_design_leverage(X_work, cr_w, cl_inv_mc, P_mc, obs_w=cl_w)[0]
+        stats, _, _, z_scores = _sandwich_inputs(
+            Y_safe, X_work, O_safe, beta_work, cr_w, phi_safe, phi_raw_safe,
+            grp_inv, cl_eff, cl_inv_mc, P_mc, sw_hw, valid_gene, drep,
+            rank_x, c_huber_eff, hm, dm, obs_weights=cl_w, cluster_rho=cl_rho,
+            return_scores=(eb_mode == "matrix_eb"),
+        )
+        vs_r, mv_r, df_r, mean_mu, rep_r, _, within_range, max_cl_lev = stats[:8]
+        pv_r = np.einsum("i,gij,j->g", cr_w, pinfo_inv_p, cr_w)
+
+    if pool is not None and not cached:
+        extra = (z_scores, max_cl_lev) if z_scores is not None else ()
+        pool(vs_r, mv_r, df_r, pv_r, rep_r, mean_mu, within_range, *extra)
+
+    conv_eff = conv_g & within_range
+    mu_full = np.exp(np.clip(O_safe + beta_work @ X_work.T, -20.0, 40.0))
+    inv_ln2 = 1.0 / math.log(2.0)
+
+    replay = {}
+    # Handle NaN poisson_var fallback (extreme dynamic range) cleanly via exact pinv
+    nan_pv = valid_gene & (~np.isfinite(pv_r))
+    if np.any(nan_pv):
+        mu_np = mu_full[nan_pv]
+        pi_np = np.einsum("gn,ni,nj->gij", mu_np, X_work, X_work)
+        pv_r[nan_pv] = np.einsum("i,gij,j->g", cr_w, np.linalg.pinv(pi_np, hermitian=True), cr_w)
+
+    eb_apply_r = valid_gene & conv_eff & rep_r & (~is_sep_g) & np.isfinite(vs_r) & np.isfinite(df_r)
+    vf_r, dfp_r, matrix_info, sep_info = _moderate_sandwich(
+        Y, X_work, O, cr_w, mu_full, phi_safe, grp_inv, sw_hw, cl_eff, P_mc, eb_apply_r,
+        vs_r, mv_r, df_r, mean_mu, np.where(np.isfinite(pv_r), pv_r, 0.), eb_mode,
+        eb_small_n_threshold, allow_underdispersion, z_scores=z_scores, max_cl_lev=max_cl_lev,
+        log_cache=log_cache, replay=replay, pool=pool,
+    )
+
+    # Strictly contrast-scale-invariant t_stat before multiplying by cs_r!
+    lfc_u = (beta_work @ cr_w) * inv_ln2
+    se_u = np.sqrt(np.maximum(vf_r, 1e-18)) * inv_ln2
+    t_r = lfc_u / np.maximum(se_u, 1e-12)
+    p_r = np.asarray(t_sf_two_sided(t_r, dfp_r), dtype=np.float64)
+    lfc_r = lfc_u * cs_r
+    se_r = se_u * cs_r
+
+    result = dict(
+        lfc_log2=np.where(eb_apply_r, lfc_r, 0.),
+        se_log2=np.where(eb_apply_r, se_r, 1e6),
+        se_model_log2=np.where(eb_apply_r, np.sqrt(np.maximum(mv_r, 1e-18)) * inv_ln2 * cs_r, 1e6),
+        t_stat=np.where(eb_apply_r, t_r, 0.),
+        df_eff=np.where(eb_apply_r, dfp_r, 1.),
+        p_raw=np.where(eb_apply_r, p_r, 1.),
+        testable=eb_apply_r.copy(),
+    )
+    if eb_mode == "matrix_eb":
+        result["matrix_eb_info"] = matrix_info
+    if replay:
+        replay.update(floor=np.where(np.isfinite(pv_r), pv_r, 0.) * (0.05 if allow_underdispersion else 1.),
+                      units=cs_r * inv_ln2)
+        result["_eb_replay"] = replay
+    sep = is_sep_g & valid_gene & np.asarray(shared_fit["firth_converged"], bool)
+    if np.any(sep):
+        moments = _fit_moments(c_huber_eff, use_nat if fast_moments is None else fast_moments,
+                               use_native=use_nat)
+        _evaluate_separated_genes(
+            result, np.flatnonzero(sep), sep_cache, Y, X_work, O, beta_work, mu_full, phi_safe,
+            grp_inv, cl_inv_mc, P_mc, sample_w*h_w, cr_w, cs_r, c_huber_eff, moments,
+            valid_gene & conv_g & ~is_sep_g, sep_info, eb_mode == "robust_two_sided",
+        )
+    return result
+
+
+def _evaluate_separated_genes(result, indices, cache, Y, X, O, beta, mu, phi, grp,
+                              cl_inv, P, sw_hw, c, scale, cutoff, moments, nonsep,
+                              sep_info, robust):
+    """Share Firth geometry within a tier. Each distinct contrast needs its own null."""
+    N, F = X.shape
+    clustered = cl_inv is not None
+    if not _check_design_cluster_replicated(X, c, cl_inv if clustered else np.arange(N)):
+        return
+    if not cache:
+        mult = np.bincount(cl_inv)[cl_inv] if clustered else np.ones(N)
+        unit = sw_hw / mult
+        prior = np.median(phi[nonsep], axis=0) if np.any(nonsep) else np.full(phi.shape[1], .1)
+        rho = 1.
+        if clustered and np.any(nonsep):
+            m = mu[nonsep]
+            residual = (Y[nonsep] - m) / np.sqrt(m * (1 + phi[nonsep][:, grp] * m))
+            rho = _donor_icc(X, np.clip(residual, -2.5, 2.5), cl_inv, np.bincount(cl_inv))
+        cache.update(unit=unit, prior=prior, deff=mult / (1 + (mult - 1)*rho),
+                     layout=_build_cluster_csr_layout(cl_inv, P, F) if clustered else None)
+    unit = cache["unit"]
+    d0, ran, typical, arm_eff, small_arm, asymmetric = sep_info
+    if robust or not ran:
+        d0 = 0.
+        typical = np.zeros_like(typical)
+    design_load = np.linalg.pinv(X).T @ c
+    ln2 = math.log(2.)
+    for g in indices:
+        y, m, ph = Y[g], mu[g], phi[g, grp]
+        if g not in cache:
+            sd = np.sqrt(m * (1 + ph*m))
+            residual = (y-m) / sd
+            a, slope, q2 = moments(m, ph, cutoff)[:3]
+            bread = unit * (m/sd)**2 * np.maximum(slope, 1e-8)
+            meat = sw_hw * unit * (m/sd)**2 * np.maximum(q2-a*a, 1e-12)
+            score = unit * (m/sd) * (np.clip(residual, -cutoff, cutoff) - a)
+            weight = unit * np.minimum(1., cutoff / np.maximum(abs(residual), 1e-15))
+            if clustered:
+                geometry = _cr2_single_gene_firth_prepare(X, cache["layout"], bread, score)
+            else:
+                fisher = unit * m / (1 + ph*m)
+                inv = np.linalg.pinv((X.T*fisher) @ X, rcond=1e-12, hermitian=True)
+                hat = np.clip(fisher * np.sum((X @ inv)*X, axis=1), 0., 1.)
+                geometry = ((X.T*bread) @ X + 1e-8*np.eye(F), max(float(sum(1.-hat)), 1.),
+                            float(np.sum(np.minimum(residual**2, 2.5**2))))
+            cache[g] = geometry, weight, meat, score
+        geometry, weight, meat, score = cache[g]
+        if clustered:
+            rep, vcr, model, df = _cr2_single_gene_firth_from_cache(X, c, meat, geometry)
+            if not rep:
+                continue
+            variance = max(model, vcr)
+        else:
+            gram, d, deviance = geometry
+            model = max(float(meat @ (X @ np.linalg.solve(gram, c))**2), 1e-18)
+            prior_df = min(d0, 50.) if small_arm > 3.000001 else 0.
+            variance = model * max(1., (deviance+prior_df)/(d+prior_df))
+            df = max(1., small_arm-1.) if asymmetric else d+prior_df
+            shape = np.min(arm_eff / np.maximum(np.maximum(phi[g], typical), 1e-4))
+            if shape < 20.:
+                variance *= max(1., shape * float(trigamma(shape)) / (20.*float(trigamma(20.))))
+                df = min(df, max(1., shape))
+        mu0, converged = _separation_null(X, c, O[g], y, ph, beta[g], weight)
+        if not converged:
+            continue
+        change = 2 * (y*np.log(m/mu0) - (y+1/ph)*np.log1p(ph*(m-mu0)/(1+ph*mu0)))
+        dev = max(float(np.sum(weight * cache["deff"] * change)), 0.)
+        if clustered:
+            w0 = unit * mu0 / (1+ph*mu0) * np.maximum(moments(mu0, ph, cutoff)[1], 1e-8)
+            rep, _, _, df = _cr2_single_gene_firth(
+                X, c, cl_inv, P, w0, score, meat, cl_layout=cache["layout"], need_var=False
+            )
+            if not rep:
+                continue
+        else:
+            effective = small_arm
+            for side in (np.maximum(design_load, 0.), np.maximum(-design_load, 0.)):
+                load = side * weight
+                if side @ side > 1e-12 * (design_load @ design_load) and load @ load > 0.:
+                    effective = min(effective, load.sum()**2 / (load @ load))
+            shape = np.min(arm_eff / np.maximum(np.maximum(phi[g], cache["prior"]), 1e-4))
+            df = min(df, max(1., effective / small_arm * shape))
+        lfc = float(beta[g] @ c) / ln2
+        t = np.sign(lfc) * np.sqrt(dev * model / variance)
+        se = math.sqrt(variance) / ln2
+        if abs(t) >= 1e-12:
+            se = max(se, abs(lfc/t))
+        result["lfc_log2"][g] = lfc * scale
+        result["se_log2"][g] = se * scale
+        result["se_model_log2"][g] = math.sqrt(model) * scale / ln2
+        result["t_stat"][g] = t
+        result["df_eff"][g] = df
+        result["p_raw"][g] = float(t_sf_two_sided(float(t), float(df)))
+        result["testable"][g] = True
 
 
 def estimate_sample_quality_weights(
@@ -3515,6 +5256,7 @@ def fit_huber_nb_glm(
     allow_underdispersion: bool = False,
     _icc_contrasts: np.ndarray | None = None,
     _origin_detached: bool = False,
+    _tier_pilot: tuple[float, np.ndarray | None] | None = None,
 ) -> dict[str, np.ndarray]:
     """Fit a Huberized NB GLM with CR2/HC2 sandwich inference.
 
@@ -3527,15 +5269,18 @@ def fit_huber_nb_glm(
     `eb_mode="upward_safe"` (default) applies upward-only Smyth EB variance stabilization
     safe under heteroskedastic/outlier designs; `eb_mode="two_sided"` enables opt-in
     symmetric Smyth EB shrinkage for clean homogeneous small-sample designs;
+    `eb_mode="robust_two_sided"` enables Phipson–Smyth (2016) robust empirical Bayes
+    shrinkage with winsorized prior ``(d0, s0^2)``, gene-specific outlier-protected
+    ``df_prior[g]``, and leverage-adjusted Huber cutoff;
     `eb_mode="matrix_eb"` enables opt-in Inverse-Wishart Matrix-EB-CR2 moderation
     with donor-eigenvalue effective-rank capping and smooth upper-tail outlier attenuation.
     `allow_underdispersion=False` (default) enforces the Poisson variance floor appropriate
     for sequencing reads; set `allow_underdispersion=True` only for genuinely sub-Poisson
     count modalities such as DDA proteomics spectral counts.
     """
-    if eb_mode not in ("upward_safe", "two_sided", "matrix_eb"):
+    if eb_mode not in ("upward_safe", "two_sided", "robust_two_sided", "matrix_eb"):
         raise ValueError(
-            f"eb_mode must be 'upward_safe', 'two_sided', or 'matrix_eb', got {eb_mode!r}."
+            f"eb_mode must be 'upward_safe', 'two_sided', 'robust_two_sided', or 'matrix_eb', got {eb_mode!r}."
         )
     if not isinstance(allow_underdispersion, (bool, np.bool_)):
         raise TypeError(f"allow_underdispersion must be a bool, got {type(allow_underdispersion).__name__}.")
@@ -3578,6 +5323,26 @@ def fit_huber_nb_glm(
 
     if backend not in ("auto", "native", "cpp", "python"):
         raise ValueError(f"Unknown backend {backend!r}; expected 'auto', 'native', 'cpp', or 'python'.")
+
+    if eb_mode == "robust_two_sided":
+        res = run_robust_eb_multicontrast(
+            Y_arr, X_arr, c_arr, off_in, groups=groups, clusters=clusters,
+            c_huber=c_huber, use_sample_weights=use_sample_weights, max_iter=max_iter,
+            tol=tol, eb_small_n_threshold=eb_small_n_threshold, backend=backend,
+            n_threads=n_threads, fast_moments=fast_moments, allow_underdispersion=allow_underdispersion,
+        )["fit"]
+        if return_fitted:
+            beta = res["beta"]
+            x_fit = X_arr
+            if "_origin_shift" in res:
+                shift, _, beta = res["_origin_shift"]
+                x_fit = X_arr - shift
+            res["mu"] = np.exp(np.clip(off_in + beta @ x_fit.T, -20., 40.))
+            group_ids = res.get("groups_effective")
+            if group_ids is None:
+                group_ids = np.zeros(N_in, dtype=int)
+            res["phi_mat"] = res["phi_group"][:, group_ids]
+        return res
 
     if not _origin_detached:
         det = _detach_large_origin(X_arr)
@@ -3811,6 +5576,11 @@ def fit_huber_nb_glm(
     groups_eff, auto_groups_used, explicit_pooled = _resolve_groups_arg(
         groups, X_arr, c_arr.reshape(1, -1), c_huber
     )
+    clusters_eb_eff = None if (clusters is not None and P_all == N_in) else clusters
+    use_sw_eff = bool(use_sample_weights) if _tier_pilot is not None else _small_n_sample_weight_guard(
+        use_sample_weights, X_arr, clusters_eb_eff, contrast=c_arr
+    )
+    c_huber_eff = c_huber
 
     use_native_backend = False
     if backend in ("auto", "native", "cpp"):
@@ -3829,7 +5599,9 @@ def fit_huber_nb_glm(
     # Working-exchangeable cluster weighting when cluster sizes are imbalanced (max/min > 1.5) & donor ICC > 0
     cluster_weights_eff: np.ndarray | None = None
     cluster_rho_eff = 0.0
-    if clusters is not None and cl_inv_all is not None and 2 <= P_all < N_in and G_in > 0:
+    if _tier_pilot is not None:
+        cluster_rho_eff, cluster_weights_eff = _tier_pilot
+    elif clusters is not None and cl_inv_all is not None and 2 <= P_all < N_in and G_in > 0:
         cl_sizes_all = np.bincount(cl_inv_all, minlength=P_all)
         if float(np.max(cl_sizes_all)) > 1.5 * float(np.min(cl_sizes_all)):
             O_icc = np.broadcast_to(off_in[None, :], (G_in, N_in)) if off_in.ndim == 1 else off_in
@@ -3875,8 +5647,8 @@ def fit_huber_nb_glm(
     if cluster_weights_eff is not None and not (use_native_backend and native_obs_weights_available(backend)):
         fm_eff = (True if fast_moments is None else fast_moments) if use_native_backend else fast_moments
         res = _fit_python_nb(
-            Y_arr, X_arr, off_in, c_arr, groups_eff, clusters, c_huber,
-            use_sample_weights, max_iter, tol, eb_small_n_threshold, fm_eff,
+            Y_arr, X_arr, off_in, c_arr, groups_eff, clusters, c_huber_eff,
+            use_sw_eff, max_iter, tol, eb_small_n_threshold, fm_eff,
             eb_mode=eb_mode, allow_underdispersion=allow_underdispersion,
             cluster_weights=cluster_weights_eff, cluster_rho=cluster_rho_eff,
             use_native_moments=use_native_backend,
@@ -3968,7 +5740,7 @@ def fit_huber_nb_glm(
             if use_py_copy_reduce:
                 res = _fit_python_nb(
                     Y_arr, X_arr, off_in, c_arr, groups_eff, clusters, c_huber,
-                    use_sample_weights, max_iter, tol, eb_small_n_threshold,
+                    use_sw_eff, max_iter, tol, eb_small_n_threshold,
                     True if fast_moments is None else fast_moments,
                     eb_mode=eb_mode, allow_underdispersion=allow_underdispersion,
                     use_native_moments=True,
@@ -3989,7 +5761,7 @@ def fit_huber_nb_glm(
                 groups=groups_eff,
                 clusters=clusters,
                 c_huber=c_huber,
-                use_sample_weights=use_sample_weights,
+                use_sample_weights=use_sw_eff,
                 max_iter=max_iter,
                 tol=tol,
                 eb_small_n_threshold=0.0,
@@ -4118,7 +5890,7 @@ def fit_huber_nb_glm(
                         groups="pooled" if groups_eff is None else groups_eff,
                         clusters=clusters,
                         c_huber=c_huber,
-                        use_sample_weights=use_sample_weights,
+                        use_sample_weights=use_sw_eff,
                         eb_small_n_threshold=eb_small_n_threshold,
                         eb_mode="matrix_eb",
                         allow_underdispersion=allow_underdispersion,
@@ -4143,8 +5915,8 @@ def fit_huber_nb_glm(
                 contrast=c_arr,
                 groups=groups_eff,
                 clusters=clusters,
-                c_huber=c_huber,
-                use_sample_weights=use_sample_weights,
+                c_huber=c_huber_eff,
+                use_sample_weights=use_sw_eff,
                 max_iter=max_iter,
                 tol=tol,
                 eb_small_n_threshold=eb_small_n_threshold,
@@ -4188,13 +5960,17 @@ def fit_huber_nb_glm(
                 res["t_stat"] = np.where(neu, 0.0, res["t_stat"])
                 res["df_eff"] = np.where(neu, 1.0, res["df_eff"])
                 res["p_raw"] = np.where(neu, 1.0, res["p_raw"])
+        res["c_huber_effective"] = float(c_huber_eff)
+        res["use_sample_weights_effective"] = bool(use_sw_eff)
         return _finalize_fit(res)
 
     res = _fit_python_nb(
-        Y_arr, X_arr, off_in, c_arr, groups_eff, clusters, c_huber,
-        use_sample_weights, max_iter, tol, eb_small_n_threshold, fast_moments,
+        Y_arr, X_arr, off_in, c_arr, groups_eff, clusters, c_huber_eff,
+        use_sw_eff, max_iter, tol, eb_small_n_threshold, fast_moments,
         eb_mode=eb_mode, allow_underdispersion=allow_underdispersion,
     )
+    res["c_huber_effective"] = float(c_huber_eff)
+    res["use_sample_weights_effective"] = bool(use_sw_eff)
     return _finalize_fit(res)
 
 
@@ -4599,12 +6375,6 @@ def _fit_python_nb(counts, X, log_offset, contrast, groups, clusters, c_huber,
     rank_x = round(float(design_hat.sum()))
     dominant = (design_hat > 0.99) & (design_load**2 > 0.5 * load_energy)
     design_rep = design_rep and not np.any(dominant)
-    # Kish support on each side is the actual arm size in a two-arm design.
-    support = [a.sum()**2 / (a @ a) for a in (np.maximum(design_load, 0),
-               np.maximum(-design_load, 0)) if a @ a > load_energy * 1e-12]
-    small_arm = min(support, default=float(N))
-    asymmetric = small_arm <= 3.000001 and max(support, default=0) > small_arm * (1.5 + 1e-9)
-
     inv_ln2 = 1.0 / np.log(2.0)
     sw_hw_base = sample_w * h_w
     sw_hw = sample_w * hw_eff
@@ -4667,182 +6437,18 @@ def _fit_python_nb(counts, X, log_offset, contrast, groups, clusters, c_huber,
     # Step 5: Small-N exact Smyth (2004) digamma/trigamma EB variance moderation
     # (excludes non-converged and separated genes from EB completely, and masks extreme clamped ratios when n_apply > 20)
     eb_apply = valid_gene & converged & cluster_replicated & (~is_separated)
-    n_apply = int(np.sum(eb_apply))
-    med_df = float(np.median(df_eff[eb_apply])) if n_apply else 1.0
-    model_prior = model_var_raw.copy()
-    if clusters is None and n_apply > 1 and med_df < eb_small_n_threshold:
-        abundance = np.log1p(mean_mu[eb_apply])
-        bins = min(10, max(1, n_apply // 50))
-        edges = np.quantile(abundance, np.arange(1, bins) / bins)
-        strata = np.searchsorted(edges, np.log1p(mean_mu))
-        for j in range(bins):
-            rows = eb_apply & (strata == j)
-            if not rows.any():
-                continue
-            trend = np.median(phi_group[rows], axis=0)
-            w = sw_hw * mu[rows] / (1 + trend[grp_inv] * mu[rows])
-            gram = np.einsum("gn,ni,nj->gij", w, X, X)
-            gram[:, diag_idx, diag_idx] += 1e-8
-            model_prior[rows] = np.linalg.solve(gram, np.broadcast_to(contrast, (rows.sum(), F))[..., None])[..., 0] @ contrast
-    ratio_sm = var_sand / np.maximum(model_prior, 1e-18)
-    if clusters is not None:
-        ratio_sm = np.clip(ratio_sm, 1e-4, 1e4)
-    if pool is not None:
-        ratio_sm, model_prior = pool(ratio_sm, model_prior)
-    eb_fit = eb_apply.copy()
-    if n_apply > 20:
-        eb_fit &= (ratio_sm > 1e-3) & (ratio_sm < 1e3)
-        if int(np.sum(eb_fit)) < 2:
-            eb_fit = eb_apply.copy()
-
-    var_final = var_sand.copy()
-    df_post = df_eff.copy()
-    eb_ran = False
-    eb_d0 = 0.0
-    K_grp = phi_group.shape[1]
-    typical_phi_k = np.zeros(K_grp, dtype=np.float64)
-    two_sided_eb = (eb_mode == "two_sided")
-    matrix_eb_active = (eb_mode == "matrix_eb")
-    matrix_eb_info: dict[str, object] | None = None
-
-    # Smooth energy-weighted effective arm size per dispersion group (zero cutoff discontinuity)
-    dl_pos = np.maximum(design_load, 0.0)
-    dl_neg = np.maximum(-design_load, 0.0)
-    total_pos_e = float(dl_pos @ dl_pos)
-    total_neg_e = float(dl_neg @ dl_neg)
-    side_thresh = 1e-12 * load_energy
-    arm_eff = np.full(K_grp, np.inf, dtype=np.float64)
-    for k_idx in range(K_grp):
-        km = (grp_inv == k_idx)
-        if not np.any(km):
-            continue
-        dp = dl_pos[km]
-        dn = dl_neg[km]
-        ep = float(dp @ dp)
-        en = float(dn @ dn)
-        ak = np.inf
-        if ep > 0.0 and total_pos_e > side_thresh:
-            share = ep / total_pos_e
-            ak = min(ak, (float(dp.sum()) ** 2) / (ep * share))
-        if en > 0.0 and total_neg_e > side_thresh:
-            share = en / total_neg_e
-            ak = min(ak, (float(dn.sum()) ** 2) / (en * share))
-        arm_eff[k_idx] = ak
-    if not np.any(np.isfinite(arm_eff)):
-        arm_eff[:] = small_arm
-
-    gene_shape = np.full(G, np.inf, dtype=np.float64)
-    for k_idx in range(K_grp):
-        if np.isfinite(arm_eff[k_idx]):
-            gene_shape = np.minimum(gene_shape, arm_eff[k_idx] / np.maximum(phi_group[:, k_idx], 1e-4))
-    gene_shape = np.where(np.isfinite(gene_shape), gene_shape, small_arm / 0.1)
-    typ_shape = small_arm / 0.1
-
-    if med_df < eb_small_n_threshold and int(np.sum(eb_fit)) > 1:
-        eb_ran = True
-        typ_shape = np.inf
-        for k_idx in range(K_grp):
-            typical_phi_k[k_idx] = float(np.median(phi_group[eb_fit, k_idx]))
-            if np.isfinite(arm_eff[k_idx]):
-                typ_shape = min(typ_shape, arm_eff[k_idx] / max(typical_phi_k[k_idx], 1e-4))
-        if not np.isfinite(typ_shape):
-            typ_shape = small_arm / 0.1
-
-        if matrix_eb_active:
-            from .multicontrast import matrix_eb_cr2
-
-            meb = matrix_eb_cr2(
-                var_sand,
-                model_var_raw,
-                df_eff,
-                mean_abundance=mean_mu,
-                cluster_scores=z_scores,
-                eb_mask=eb_apply,
-                n_clusters=P if clusters is not None else None,
-                max_cluster_leverage=(max_cl_lev if clusters is not None else None),
-            )
-            var_final[eb_apply] = np.asarray(meb["V_post"], dtype=np.float64)[eb_apply]
-            df_post[eb_apply] = np.asarray(meb["eta_post"], dtype=np.float64)[eb_apply]
-            eb_d0 = float(meb["nu0_eff"])
-            matrix_eb_info = {
-                "nu0_raw": float(meb["nu0_raw"]),
-                "nu_max": float(meb["nu_max"]),
-                "nu0_eff": float(meb["nu0_eff"]),
-                "g_eff": float(meb["g_eff"]),
-                "g_eff_star": float(meb["g_eff_star"]),
-                "pr_ratio": float(meb["pr_ratio"]),
-                "nu0_gene": meb["nu0_gene"],
-                "omega0": meb["omega0"],
-            }
-        else:
-            eb_d0, eb_prior_ratio, _ = smyth_eb_parameters(ratio_sm[eb_fit], df_eff[eb_fit], 0.01, 100.0)
-            prior_ratio = np.full(G, eb_prior_ratio)
-            if clusters is not None:
-                # Between-donor variation scales differently with abundance from
-                # within-cell model variance. Fit the ratio in abundance strata.
-                n_bins = min(10, max(1, int(eb_fit.sum()) // 50))
-                edges = np.quantile(mean_mu[eb_fit], np.arange(1, n_bins) / n_bins)
-                strata = np.searchsorted(edges, mean_mu)
-                for j in range(n_bins):
-                    train = eb_fit & (strata == j)
-                    if train.sum() >= 2:
-                        prior_ratio[strata == j] = smyth_eb_parameters(ratio_sm[train], df_eff[train])[1]
-
-            if two_sided_eb:
-                prior_df = min(eb_d0, 50.0)
-                posterior = (df_eff * var_sand + prior_df * prior_ratio * model_prior) / (df_eff + prior_df)
-                var_final[eb_apply] = posterior[eb_apply]
-                df_post[eb_apply] = df_eff[eb_apply] + prior_df
-            elif clusters is not None:
-                prior_df = min(eb_d0, 50.0, typ_shape)
-                weight = np.minimum(df_eff, prior_df)
-                posterior = (df_eff * var_sand + weight * prior_ratio * model_prior) / (df_eff + weight)
-                var_final[eb_apply] = np.maximum(var_sand[eb_apply], posterior[eb_apply])
-            else:
-                # Log-Gamma(k) excess kurtosis ~ 2/k matches Student-t df = 4 + 3*k;
-                # retain Behrens-Fisher small-arm guard on asymmetric / severely heteroskedastic genes
-                # without starving balanced/multi-arm designs or crushing df_post below measured df_eff.
-                prior_df = min(eb_d0, 50.0, 4.0 + 3.0 * typ_shape)
-                limited = (small_arm <= 3.000001) | (df_eff < small_arm - 1.0 - 1e-6)
-                cap_gene = np.minimum(prior_df, 4.0 + 3.0 * gene_shape)
-                weight = np.where(limited, np.minimum(1.0, cap_gene), cap_gene)
-                posterior = (df_eff * var_sand + weight * prior_ratio * model_prior) / (df_eff + weight)
-                var_final[eb_apply] = np.maximum(var_sand[eb_apply], posterior[eb_apply])
-                effective = np.where(posterior >= var_sand, weight,
-                                     np.minimum(weight, df_eff * posterior / np.maximum(var_sand, 1e-18)))
-                shape_eff = np.minimum(gene_shape, typ_shape)
-                df_post[eb_apply] += np.minimum(effective, 4.0 + 3.0 * shape_eff)[eb_apply]
-                if asymmetric:
-                    df_post[eb_apply] = np.minimum(df_post[eb_apply], np.maximum(df_eff[eb_apply], small_arm))
     poisson_info = (mu @ XX_flat).reshape(G, F, F) if use_blas_h else np.einsum("gn,ni,nj->gij", mu, X, X)
     poisson_var = np.einsum("i,gij,j->g", contrast, np.linalg.pinv(poisson_info, hermitian=True), contrast)
-    var_final = np.maximum(var_final, (0.05 * poisson_var) if allow_underdispersion else poisson_var)
-
-    if clusters is None:
-        ref_20 = 20.0 * float(trigamma(20.0))
-        use_kurtosis_bound = eb_ran or (n_apply > 1 and med_df >= 20.0)
-        if not (two_sided_eb and eb_ran):
-            if use_kurtosis_bound:
-                shape = np.maximum(np.minimum(gene_shape, typ_shape) if eb_ran else gene_shape, 0.25)
-                small = shape < 20.
-                if np.any(small):
-                    k = shape[small]
-                    var_final[small] *= np.maximum(1., k * trigamma(k) / ref_20)
-                    df_post[small] = np.minimum(df_post[small], 4.0 + 3.0 * k)
-            else:
-                cv2 = np.zeros(G, dtype=np.float64)
-                for k_idx in range(K_grp):
-                    km = (grp_inv == k_idx)
-                    if np.any(km) and np.isfinite(arm_eff[k_idx]) and arm_eff[k_idx] > 0.0:
-                        mu_k = np.mean(mu[:, km], axis=1)
-                        w_k = small_arm / arm_eff[k_idx]
-                        cv2 = np.maximum(cv2, w_k * (1.0 / np.maximum(mu_k, 1e-4) + phi_group[:, k_idx]))
-                shape = np.maximum(max(small_arm - 1.0, 1.0) / np.maximum(cv2, 1e-4), 0.25)
-                small = shape < 20.
-                if np.any(small):
-                    k = shape[small]
-                    var_final[small] *= np.maximum(1., k * trigamma(k) / ref_20)
-                    df_post[small] = np.minimum(df_post[small], np.maximum(1., k))
+    var_final, df_post, matrix_eb_info, sep_info = _moderate_sandwich(
+        Y, X, O, contrast, mu, phi_group, grp_inv, sw_hw, clusters, P, eb_apply,
+        var_sand, model_var_raw, df_eff, mean_mu, poisson_var, eb_mode, eb_small_n_threshold,
+        allow_underdispersion, pool=pool, z_scores=z_scores, max_cl_lev=max_cl_lev,
+    )
+    eb_d0, eb_ran, typical_phi_k, arm_eff, small_arm, asymmetric = sep_info
+    K_grp = len(arm_eff)
+    robust_two_sided_eb = eb_mode == "robust_two_sided"
+    matrix_eb_active = eb_mode == "matrix_eb"
+    ref_20 = 20.0 * float(trigamma(20.0))
 
     lfc_log2 = lfc_raw_log2.copy()
     se_log2 = np.sqrt(np.maximum(var_final, 1e-18)) * inv_ln2
@@ -5050,14 +6656,18 @@ def _fit_python_nb(counts, X, log_offset, contrast, groups, clusters, c_huber,
                 mvar = max(float(np.sum(mw * (X @ v)**2)), 1e-18)
                 d = max(float(np.sum(1.0 - h_f)), 1.0)
                 ql = np.sum(np.minimum(r*r, C_DISP**2)) / d
-                d0 = min(eb_d0, 50.0) if eb_ran and small_arm > 3.000001 else 0.0
+                d0 = min(eb_d0, 50.0) if (eb_ran and (not robust_two_sided_eb) and small_arm > 3.000001) else 0.0
                 variance = mvar * max(1.0, (d * ql + d0) / (d + d0))
                 df = max(1.0, small_arm - 1.0) if asymmetric else d + d0
             if clusters is None:
                 k = np.inf
                 for k_idx in range(K_grp):
                     if np.isfinite(arm_eff[k_idx]):
-                        ph = max(float(phi_group[g, k_idx]), float(typical_phi_k[k_idx]) if eb_ran else 0.0, 1e-4)
+                        ph = max(
+                            float(phi_group[g, k_idx]),
+                            float(typical_phi_k[k_idx]) if (eb_ran and not robust_two_sided_eb) else 0.0,
+                            1e-4,
+                        )
                         k = min(k, float(arm_eff[k_idx]) / ph)
                 if np.isfinite(k) and k < 20.:
                     variance *= max(1., k * float(trigamma(k)) / ref_20)

@@ -3,22 +3,22 @@
 Provides:
   - ``python3 -m quickmaffs doctor [--json]``:
       Probes CPU model, physical/logical core counts, SIMD ISA flags (from ``/proc/cpuinfo``),
-      Python / NumPy / SciPy / R versions, loads all 7 native C++20 OpenMP libraries
-      (``libquickmaffs_{core,splicing,sparse,linalg,exact,survival,manifold}.so``) via
-      ``quickmaffs._native_loader.find_native_library`` (supporting both wheel-bundled
+      Python / NumPy / SciPy / R versions, loads all 16 native C99/C++20 OpenMP libraries
+      via ``quickmaffs._native_loader.find_native_library`` (supporting both wheel-bundled
       ``quickmaffs/_native/`` and in-tree ``native/`` builds), verifies required exported
-      symbols, and reports SHA-256 digests of every compiled binary.
+      C-ABI symbols, and reports SHA-256 digests of every compiled binary.
   - ``python3 -m quickmaffs verify [--out verify.json] [--check-seal verify.json]``:
-      Executes a fast, self-contained 18-gate mathematical verification suite covering
+      Executes a fast, self-contained 21-gate mathematical verification suite covering
       NB moments, Matrix CR2 (``1v1+z -> p=1.0``, ``2v2+z -> df=2.0``, 5-plex
       ``H_p=diag(0.2,0.8)`` SE ``1.11898104``), exact Smyth EB, root-solved ``gamma_star``,
       Loader ``L=1e12`` hypergeometric ``0.5``, DL/PM ``1.2613e-16``, Huber-NNLS ``1e-8``
       rescaling invariance, BB ``n=61, p=0.001``, CSR-vs-dense parity, zero-``scipy``
       ``run_de``, IHW zero-leakage & Grenander budget, CAMERA-VIF pathway symmetry &
       shift invariance, differential dispersion Poisson boundary & native parity,
-      multi-contrast HTZ ``GL(2)`` invariance, latent-cluster & TOST equivalence, and
-      multi-omic / wild-bootstrap / mash / location-scale invariants, emitting a
-      canonical SHA-256-sealed JSON certificate.
+      multi-contrast HTZ ``GL(2)`` invariance, latent-cluster & TOST equivalence,
+      multi-omic / wild-bootstrap / mash / location-scale invariants, and v1.1 manifold,
+      orthogonal multi-group, and confounding guards, emitting a canonical
+      SHA-256-sealed JSON certificate.
 """
 from __future__ import annotations
 
@@ -40,96 +40,21 @@ from typing import Any, Callable
 
 import numpy as np
 
-from ._native_loader import find_native_library
+from ._native_loader import (
+    NATIVE_LIBRARY_ENV_VARS,
+    NATIVE_LIBRARY_SPECS,
+    find_native_library,
+)
 
 VERIFY_SCHEMA_VERSION = "quickmaffs.verify.v1"
 
 _OPTIONAL_BINARIES: frozenset[str] = frozenset()
 
-_BINARY_ENV_VARS: dict[str, str] = {
-    "libquickmaffs_core": "QUICKMAFFS_CORE_SO",
-    "libquickmaffs_splicing": "QUICKMAFFS_SPLICING_SO",
-    "libquickmaffs_sparse": "QUICKMAFFS_SPARSE_SO",
-    "libquickmaffs_linalg": "QUICKMAFFS_LINALG_SO",
-    "libquickmaffs_exact": "QUICKMAFFS_EXACT_SO",
-    "libquickmaffs_survival": "QUICKMAFFS_SURVIVAL_SO",
-    "libquickmaffs_manifold": "QUICKMAFFS_MANIFOLD_SO",
-}
+_BINARY_ENV_VARS: dict[str, str] = dict(NATIVE_LIBRARY_ENV_VARS)
 
 _BINARY_SPECS: list[tuple[str, str, tuple[str, ...]]] = [
-    (
-        "libquickmaffs_core",
-        "native/libquickmaffs_core.so",
-        (
-            "quickmaffs_fit_huber_nb_f64",
-            "quickmaffs_nb_huber_moments_f64",
-            "quickmaffs_hypergeom_sf_f64",
-            "quickmaffs_scale_propagated_pvalues_f64",
-            "quickmaffs_gamma_star_f64",
-            "quickmaffs_fit_tmt_cr2_f64",
-            "quickmaffs_diff_disp_solve_f64",
-            "quickmaffs_disp_q2_r2m_f64",
-            "quickmaffs_wild_cluster_boot_f64",
-        ),
-    ),
-    (
-        "libquickmaffs_splicing",
-        "native/libquickmaffs_splicing.so",
-        (
-            "quickmaffs_fit_huber_bb_f64",
-            "quickmaffs_bb_huber_moments_f64",
-            "quickmaffs_bb_huber_moments_ext_f64",
-        ),
-    ),
-    (
-        "libquickmaffs_sparse",
-        "native/libquickmaffs_sparse.so",
-        (
-            "quickmaffs_fit_huber_nb_csr_f64",
-            "quickmaffs_pseudobulk_csr_f64",
-            "quickmaffs_csr_irls_chunk_accum_f64",
-            "quickmaffs_csr_disp_chunk_accum_f64",
-            "quickmaffs_csr_cr2_chunk_accum_f64",
-        ),
-    ),
-    (
-        "libquickmaffs_linalg",
-        "native/libquickmaffs_linalg.so",
-        ("quickmaffs_huber_nnls_batch_f64",),
-    ),
-    (
-        "libquickmaffs_exact",
-        "native/libquickmaffs_exact.so",
-        (
-            "quickmaffs_exact_isa_level",
-            "quickmaffs_exact_signflip_f64",
-            "quickmaffs_exact_perm_2arm_f64",
-            "quickmaffs_spa_signflip_f64",
-            "quickmaffs_gh16_mnar_eval_f64",
-        ),
-    ),
-    (
-        "libquickmaffs_survival",
-        "native/libquickmaffs_survival.so",
-        (
-            "quickmaffs_survival_isa_level",
-            "quickmaffs_el_spa_cr2_f64",
-            "quickmaffs_finegray_eval_single_f64",
-            "quickmaffs_finegray_frailty_batch_f64",
-            "quickmaffs_survival_stage_b_polish_f64",
-        ),
-    ),
-    (
-        "libquickmaffs_manifold",
-        "native/libquickmaffs_manifold.so",
-        (
-            "quickmaffs_manifold_isa_level",
-            "quickmaffs_pairwise_hodge_shifts_f64",
-            "quickmaffs_accumulate_csr_strata_f64",
-            "quickmaffs_paired_schur_cr2_f64",
-            "quickmaffs_asymmetric_ash_em_f64",
-        ),
-    ),
+    (name, f"native/{name}.so", symbols)
+    for name, _, symbols in NATIVE_LIBRARY_SPECS
 ]
 
 _SIMD_INTEREST = (
@@ -162,7 +87,7 @@ def _package_version() -> str:
     try:
         return importlib.metadata.version("quickmaffs")
     except importlib.metadata.PackageNotFoundError:
-        return "1.0.0"
+        return "1.1.0"
 
 
 def _sha256_file(path: Path) -> str:
@@ -368,7 +293,7 @@ def _print_doctor_report(rep: dict[str, Any]) -> None:
     if r_info["available"]:
         print(f"R path      : {r_info['path']}")
     print("-" * 84)
-    print("Native C++20 Libraries:")
+    print("Native C99/C++20 Libraries:")
     for b in rep["binaries"]:
         is_opt = bool(b.get("optional", False))
         if b["loaded"] and b["symbols_ok"]:
@@ -389,16 +314,16 @@ def _print_doctor_report(rep: dict[str, Any]) -> None:
     n_req_ok = rep.get("required_binaries_ok", sum(1 for b in rep["binaries"] if not b.get("optional") and b["loaded"] and b["symbols_ok"]))
     n_req_tot = rep.get("required_binaries_total", sum(1 for b in rep["binaries"] if not b.get("optional")))
     overall = (
-        f"HEALTHY (all {n_req_ok}/{n_req_tot} required native C++20 libraries loaded and verified)"
+        f"HEALTHY (all {n_req_ok}/{n_req_tot} required native C99/C++20 libraries loaded and verified)"
         if rep["all_binaries_ok"]
-        else f"DEGRADED ({n_req_ok}/{n_req_tot} required native C++20 libraries loaded)"
+        else f"DEGRADED ({n_req_ok}/{n_req_tot} required native C99/C++20 libraries loaded)"
     )
     print(f"Status      : {overall}")
     print("=" * 84)
 
 
 # =============================================================================
-# Self-Contained 18-Gate Verification Suite (``quickmaffs verify``)
+# Self-Contained 21-Gate Verification Suite (``quickmaffs verify``)
 # =============================================================================
 
 
@@ -1544,6 +1469,170 @@ def _gate_18_multiomic_wild_boot_and_subtypes() -> dict[str, Any]:
     }
 
 
+def _gate_19_orthomulti_and_np_lfdr() -> dict[str, Any]:
+    """Gate 19: OrthoMulti v2.1 2-group exact 0-ULP no-op, 3-group GL(P)/S_N invariance & NP-lfdr."""
+    from .pipeline import run_de
+
+    rng = np.random.default_rng(1901)
+    # 1. Exact 0.0-ULP 2-group no-op
+    N2, G2 = 12, 48
+    X2 = np.column_stack([np.ones(N2), np.array([0.0] * 6 + [1.0] * 6)])
+    c2 = np.array([0.0, 1.0])
+    mu2 = np.full((G2, N2), 40.0)
+    mu2[:8, 6:] *= 2.4
+    Y2 = rng.negative_binomial(10.0, 10.0 / (10.0 + mu2)).astype(np.float64)
+    r2_off = run_de(Y2, X2, c2, ortho_multi="off", fdr_method="bh")
+    r2_on = run_de(Y2, X2, c2, ortho_multi="on", fdr_method="bh")
+    noop_err = float(np.max(np.abs(r2_off["q_comp"] - r2_on["q_comp"])))
+    _check(noop_err == 0.0, f"2-group ortho_multi must be exact 0.0-ULP no-op, got {noop_err:.3e}")
+
+    # 2. 3-group GL(P) + S_N equivariance under OrthoMulti + NP-lfdr
+    N3, G3 = 18, 60
+    grp = np.repeat([0, 1, 2], 6)
+    X3 = np.column_stack([np.ones(N3), (grp == 1).astype(float), (grp == 2).astype(float)])
+    c3 = np.array([0.0, 1.0, 0.0])
+    mu3 = np.full((G3, N3), 45.0)
+    mu3[:12, grp == 1] *= 2.2
+    mu3[:12, grp == 2] *= 2.6
+    Y3 = rng.negative_binomial(10.0, 10.0 / (10.0 + mu3)).astype(np.float64)
+    r3 = run_de(Y3, X3, c3, ortho_multi="on", fdr_method="np_lfdr")
+    A = np.array([[1.0, 0.3, -0.2], [0.0, 1.4, 0.5], [0.0, -0.4, 0.9]])
+    perm = rng.permutation(N3)
+    r3_t = run_de(Y3[:, perm], (X3 @ A)[perm], A.T @ c3, ortho_multi="on", fdr_method="np_lfdr")
+    glp_err = float(np.max(np.abs(r3["q_comp"] - r3_t["q_comp"])))
+    _check(math.isfinite(glp_err) and glp_err < 1e-10, f"OrthoMulti GL(P)/S_N drift={glp_err:.3e}")
+    return {
+        "two_group_noop_err": float(noop_err),
+        "orthomulti_glp_sn_err": float(glp_err),
+    }
+
+
+def _gate_20_confounding_v2_and_dispersion_receipt() -> dict[str, Any]:
+    """Gate 20: Confounding v2 min_df_perp=20 guard, Lanczos PCA-BE, fail-closed RUV & dispersion receipt."""
+    from .confounding import pca_buja_eyuboglu, run_de_cross_fitted_pcabe, ruv_iii_prps_factors
+    from .dispersion_test import generate_dispersion_feature_receipt, test_differential_dispersion
+    from .pipeline import run_de
+
+    rng = np.random.default_rng(2001)
+    # 1. Small-cohort min_df_perp=20 exact 0.0-ULP guard (4v4)
+    X_sm = np.column_stack([np.ones(8), np.array([0.0] * 4 + [1.0] * 4)])
+    c_sm = np.array([0.0, 1.0])
+    mu_sm = np.full((40, 8), 45.0)
+    mu_sm[:6, 4:] *= 2.5
+    Y_sm = rng.negative_binomial(12.0, 12.0 / (12.0 + mu_sm)).astype(np.float64)
+    base_sm = run_de(Y_sm, X_sm, c_sm)
+    adj_sm = run_de_cross_fitted_pcabe(Y_sm, X_sm, c_sm)
+    guard_err = float(np.max(np.abs(base_sm["p_comp"] - adj_sm["p_comp"])))
+    _check(int(adj_sm["pca_be"]["k_selected"]) == 0 and guard_err == 0.0, f"min_df_perp guard failed: {guard_err:.3e}")
+
+    # 2. Lanczos PCA-BE rank-1 recovery & fail-closed RUV
+    N_p, G_p = 28, 80
+    trt_p = np.array([0.0] * 14 + [1.0] * 14)
+    X_p = np.column_stack([np.ones(N_p), trt_p])
+    u = rng.normal(0.0, 1.0, size=N_p)
+    u -= X_p @ np.linalg.lstsq(X_p, u, rcond=None)[0]
+    u /= np.linalg.norm(u)
+    Z_p = rng.normal(0.0, 4.0, size=(G_p, 1)) @ u[None, :] + rng.normal(0.0, 0.35, size=(G_p, N_p))
+    pc = pca_buja_eyuboglu(Z_p, max_k=4, n_perm=20, seed=2001, design_X=X_p)
+    _check(int(pc["k_selected"]) == 1, f"Expected 1 Lanczos factor, got {pc['k_selected']}")
+    ruv_failed_closed = False
+    try:
+        ruv_iii_prps_factors(Z_p, trt_p.astype(int), np.tile([0, 1], N_p // 2), np.zeros(G_p, dtype=bool), k=1, design_X=X_p)
+    except ValueError:
+        ruv_failed_closed = True
+    _check(ruv_failed_closed, "ruv_iii_prps_factors failed to reject empty control panel")
+
+    # 3. Dispersion return_evidence + Layer-2 receipt generation & isolated Python replay verification
+    from .receipts import verify_receipt_replay
+
+    grp_d = np.array([0] * 6 + [1] * 6)
+    X_d = np.column_stack([np.ones(12), grp_d.astype(float)])
+    mu_d = np.full((16, 12), 20.0)
+    Y_d = rng.negative_binomial(8.0, 8.0 / (8.0 + mu_d)).astype(np.float64)
+    rd = test_differential_dispersion(Y_d, X_d, grp_d, return_evidence=True)
+    rec = generate_dispersion_feature_receipt(rd, feature=0)
+    rep_d = verify_receipt_replay(rec, verify_r=False)
+    _check(rep_d["verified"] is True, f"Dispersion receipt isolated replay failed: {rep_d.get('failures')}")
+    return {
+        "min_df_perp_guard_err": float(guard_err),
+        "lanczos_factors": int(pc["k_selected"]),
+        "ruv_fail_closed": bool(ruv_failed_closed),
+    }
+
+
+def _gate_21_bridge_tmt_and_glmm_overlap() -> dict[str, Any]:
+    """Gate 21: Bridge-TMT dropped-pool & confounded-plex guard + crossed/nested GLMM + Base-R receipts."""
+    from .glmm_bridge import (
+        generate_bridge_tmt_receipt,
+        generate_glmm_receipt,
+        run_bridge_tmt_proteomics,
+        run_glmm_dataframe,
+    )
+
+    rng = np.random.default_rng(2101)
+    G, B, C = 10, 4, 6
+    Y_bt = rng.normal(20.0, 0.35, size=(G, B * C))
+    plex = np.repeat(np.arange(B), C)
+    is_br = np.tile(np.array([1, 0, 0, 0, 0, 0]), B)
+    arm = np.tile(np.array([0, 0, 0, 1, 1, 1]), B)
+    X_bt = np.column_stack([np.ones(B * C), arm.astype(float)])
+    Y_bt[:3, (arm == 1) & (is_br == 0)] += 1.6
+    Y_bt[:, 6] = np.nan  # dropped bridge pool
+    res_bt = run_bridge_tmt_proteomics(Y_bt, X_bt, np.array([0.0, 1.0]), plex, is_br)
+    rc_bt = generate_bridge_tmt_receipt(res_bt, feature=0, verify_r=False)
+    _check(
+        int(res_bt["status"][0]) == 0
+        and float(res_bt["delta"][0]) > 1.0
+        and rc_bt["verifies_raw_estimator"] is True
+        and abs(float(rc_bt["delta"]) - float(res_bt["delta"][0])) == 0.0
+        and abs(float(rc_bt["p_bh"]) - float(res_bt["p_bh"][0])) == 0.0
+        and abs(float(rc_bt["p_fwer"]) - float(res_bt["p_fwer"][0])) == 0.0,
+        "Bridge-TMT dropped-pool fit or Base-R receipt failed",
+    )
+
+    # Confounded single-arm-per-plex fail-closed guard
+    conf_blocked = False
+    Y_cf = rng.normal(20.0, 0.3, size=(4, 12))
+    br_cf = np.array([1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0])
+    Y_cf[:, br_cf == 1] = np.nan
+    try:
+        run_bridge_tmt_proteomics(
+            Y_cf,
+            np.column_stack([np.ones(12), np.array([0]*6 + [1]*6, dtype=float)]),
+            np.array([0.0, 1.0]),
+            np.array([0]*6 + [1]*6),
+            br_cf,
+        )
+    except ValueError:
+        conf_blocked = True
+    _check(conf_blocked, "Bridge-TMT confounded-plex guard did not fail closed")
+
+    # Crossed GLMM + Base-R receipt
+    N = 32
+    cl = np.repeat(np.arange(8), 4)
+    bt = np.tile(np.arange(4), 8)
+    trt = np.tile(np.array([0.0, 0.0, 1.0, 1.0]), 8)
+    X_g = np.column_stack([np.ones(N), trt])
+    Y_g = 18.0 + rng.normal(0.0, 0.35, size=(10, N)) + rng.normal(0.0, 0.4, size=(10, 8))[:, cl]
+    Y_g[:3, trt == 1.0] += 1.3
+    res_gl = run_glmm_dataframe(Y_g, X_g, np.array([0.0, 1.0]), cl, batch_id=bt, topology="crossed")
+    rc_gl = generate_glmm_receipt(res_gl, feature=0, verify_r=False)
+    _check(
+        int(res_gl["status"][0]) == 0
+        and float(res_gl["delta"][0]) > 0.8
+        and rc_gl["verifies_raw_estimator"] is True
+        and abs(float(rc_gl["delta"]) - float(res_gl["delta"][0])) == 0.0
+        and abs(float(rc_gl["p_bh"]) - float(res_gl["p_bh"][0])) == 0.0
+        and abs(float(rc_gl["p_fwer"]) - float(res_gl["p_fwer"][0])) == 0.0,
+        "Crossed GLMM fit or Base-R receipt failed",
+    )
+    return {
+        "bridge_tmt_delta0": round(float(res_bt["delta"][0]), 6),
+        "bridge_confounded_blocked": bool(conf_blocked),
+        "glmm_crossed_delta0": round(float(res_gl["delta"][0]), 6),
+    }
+
+
 _VERIFY_GATES: list[tuple[str, str, Callable[[], dict[str, Any]]]] = [
     ("nb_huber_moments", "NB Huber moments (unfloored low-mu, c=1e19, mu=1e16, Poisson, Py/C++ parity)", _gate_01_nb_moments),
     ("matrix_cr2_1v1_plus_z", "Matrix CR2 1v1+z -> p=1.0 across NB, CSR, BB, TMT", _gate_02_matrix_cr2_1v1_plus_z),
@@ -1563,6 +1652,9 @@ _VERIFY_GATES: list[tuple[str, str, Callable[[], dict[str, Any]]]] = [
     ("multicontrast_htz_glq_invariance", "Multicontrast q=1 identity, GL(2) invariance (<1e-11) & f_sf(1,1e10,1e10)=0.5", _gate_16_multicontrast_htz_glq_invariance),
     ("latent_cluster_and_tost_equivalence", "Latent-cluster het-null silence/block recovery & TOST gamma monotonicity", _gate_17_latent_cluster_and_tost_equivalence),
     ("multiomic_wild_boot_and_subtypes", "Multi-omic R_scale/CCT, wild-boot C++/Py parity, mash EM & location-scale", _gate_18_multiomic_wild_boot_and_subtypes),
+    ("orthomulti_and_np_lfdr", "OrthoMulti v2.1 2-group 0-ULP no-op & 3-group GL(P)/S_N invariance", _gate_19_orthomulti_and_np_lfdr),
+    ("confounding_v2_and_dispersion_receipt", "Confounding v2 min_df_perp guard, Lanczos PCA-BE, fail-closed RUV & dispersion receipt", _gate_20_confounding_v2_and_dispersion_receipt),
+    ("bridge_tmt_and_glmm_overlap", "Bridge-TMT dropped-pool & confounded-plex guard, crossed GLMM & Base-R receipts", _gate_21_bridge_tmt_and_glmm_overlap),
 ]
 
 
@@ -1784,7 +1876,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_ver = sub.add_parser(
         "verify",
-        help="Run self-contained 18-gate mathematical verification suite and emit SHA-256-sealed verify.json",
+        help="Run self-contained 21-gate mathematical verification suite and emit SHA-256-sealed verify.json",
     )
     p_ver.add_argument("--out", default=None, help="Path to write SHA-256-sealed verification JSON (e.g. verify.json)")
     p_ver.add_argument("--check-seal", default=None, help="Verify the canonical seal_sha256 of an existing verify.json")

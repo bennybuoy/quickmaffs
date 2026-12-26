@@ -342,10 +342,10 @@ def _bell_mccaffrey_cr2_linear(
     beta_op = a_vec * sqrt_w
     a_global_norm = float(np.linalg.norm(a_vec))
 
-    M = np.eye(N, dtype=np.float64) - (Ur @ Ur.T)
-
     cluster_ops: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
-    G_bm = np.zeros((N, n_clusters), dtype=np.float64)
+    r_rank = int(Ur.shape[1])
+    u_norm2 = np.zeros(n_clusters, dtype=np.float64)
+    W_bm = np.zeros((n_clusters, r_rank), dtype=np.float64)
     unreplicated = False
     n_active_clusters = 0
 
@@ -357,7 +357,8 @@ def _bell_mccaffrey_cr2_linear(
         if has_contrast:
             n_active_clusters += 1
 
-        M_pp = M[np.ix_(idx_p, idx_p)]
+        Ur_p = Ur[idx_p]
+        M_pp = np.eye(idx_p.size, dtype=np.float64) - (Ur_p @ Ur_p.T)
         M_pp = 0.5 * (M_pp + M_pp.T)
         if idx_p.size == 1:
             lam_0 = float(M_pp[0, 0])
@@ -383,23 +384,30 @@ def _bell_mccaffrey_cr2_linear(
             A_p = 0.5 * (A_p + A_p.T)
             u_p = A_p @ a_p
         cluster_ops.append((idx_p, a_p, A_p))
-        G_bm[:, p] = M[:, idx_p] @ u_p
+        u_norm2[p] = float(np.dot(u_p, u_p))
+        W_bm[p] = Ur_p.T @ u_p
 
     if n_active_clusters < 2:
         unreplicated = True
 
-    # Scale-invariant Gram normalization before Satterthwaite df = (tr Q)^2 / tr(Q^2)
-    g_scale = float(np.linalg.norm(G_bm))
-    if not unreplicated and g_scale > 0.0 and math.isfinite(g_scale):
-        G_unit = G_bm / g_scale
-        Q = G_unit.T @ G_unit
-        tr_q = float(np.trace(Q))
-        tr_q2 = float(np.sum(Q * Q))
+    # Exact O(P * r^2) Bell-McCaffrey Satterthwaite df = (tr Q)^2 / tr(Q^2)
+    # where Q = G_bm^T G_bm = diag(u_norm2) - W_bm @ W_bm.T (zero N x N or N x P allocation!).
+    w_norm2 = np.sum(W_bm * W_bm, axis=1)
+    q_diag = np.maximum(u_norm2 - w_norm2, 0.0)
+    tr_q_raw = float(np.sum(q_diag))
+    if not unreplicated and tr_q_raw > 0.0 and math.isfinite(tr_q_raw):
+        inv_sc = 1.0 / tr_q_raw
+        qd_s = q_diag * inv_sc
+        W_s = W_bm * math.sqrt(inv_sc)
+        WtW = W_s.T @ W_s  # (r, r)
+        off_sq = max(float(np.sum(WtW * WtW)) - float(np.sum((w_norm2 * inv_sc) ** 2)), 0.0)
+        tr_q = float(np.sum(qd_s))
+        tr_q2 = float(np.sum(qd_s * qd_s)) + off_sq
         df_bm = max((tr_q * tr_q) / tr_q2, 1.0) if (tr_q > 0.0 and tr_q2 > 0.0) else 1.0
     else:
         df_bm = 1.0
 
-    return beta_op, M, cluster_ops, df_bm, v_model_factor, unreplicated
+    return beta_op, Ur, cluster_ops, df_bm, v_model_factor, unreplicated
 
 
 def pcv_cr2(
@@ -787,7 +795,7 @@ def pcv_cr2(
         X_des[s_work == s, s] = 1.0
     X_des[:, n_strata] = T_c
 
-    beta_op, M_proj, cluster_ops, df_bm, v_model_factor, unreplicated = _bell_mccaffrey_cr2_linear(
+    beta_op, Ur_proj, cluster_ops, df_bm, v_model_factor, unreplicated = _bell_mccaffrey_cr2_linear(
         X_des, w_work, cl_work, P, contrast_idx=n_strata
     )
 
@@ -816,10 +824,10 @@ def pcv_cr2(
     beta_raw = Y_work @ beta_op
     beta = Z_adj @ beta_op
 
-    # Weighted residuals e_g = (I - H) (W^{1/2} Z_adj_g)
+    # Weighted residuals e_g = (I - U_r U_r^T) (W^{1/2} Z_adj_g) in O(G * N * r) without N x N matrix
     sqrt_w = np.sqrt(w_work)
     Zw = Z_adj * sqrt_w[None, :]
-    E_res = Zw @ M_proj.T
+    E_res = Zw - (Zw @ Ur_proj) @ Ur_proj.T
 
     U_cr2 = np.empty((G, P), dtype=np.float64)
     U_pcv_out = np.empty((G, P), dtype=np.float64)

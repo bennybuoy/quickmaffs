@@ -1951,3 +1951,26 @@ def asymmetric_ash_em(
         return post_mean, post_sd, lfsr
 
     return _asymmetric_ash_em_numpy(bv_c, se_c, wg_c, max_iter=max_iter_i, tol=tol_f)
+
+
+def _stage_b_native(b, se, precision, slabs, iterations, delta, pi0, pos, neg):
+    """Return updated EM state, or the likelihood and responsibilities for zero iterations."""
+    lib = _load_lib()
+    if not hasattr(lib, "quickmaffs_stage_b"):
+        return None
+    inputs = [np.require(a, dtype=np.float64, requirements=["C", "A"]) for a in (b, se, precision, slabs)]
+    n = inputs[0].size
+    if (not n or any(a.shape != (n,) for a in inputs[:3]) or inputs[3].size != 7
+            or np.shape(pos) != (7,) or np.shape(neg) != (7,)):
+        return None
+    state = np.array([delta, pi0, *pos, *neg, 0.], dtype=np.float64)
+    resp = None if iterations else np.empty((n, 15))
+    fn = lib.quickmaffs_stage_b
+    ptr = ctypes.c_void_p
+    fn.argtypes = [ctypes.c_int64, ptr, ptr, ptr, ptr, ctypes.c_int, ptr, ptr]
+    if fn(n, *(a.ctypes.data for a in inputs), iterations, state.ctypes.data,
+          None if iterations else resp.ctypes.data):
+        raise RuntimeError("Stage B kernel failed")
+    if iterations:
+        return float(state[0]), float(state[1]), state[2:9], state[9:16]
+    return float(state[-1]), resp[:, 0], resp[:, 1:8], resp[:, 8:]

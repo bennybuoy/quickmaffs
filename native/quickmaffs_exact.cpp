@@ -3544,10 +3544,14 @@ int quickmaffs_exact_signflip_f64_isa(
     const size_t n_tiles = (g_features + TILE_W - 1u) / TILE_W;
 
     if (use_exact) {
+#ifdef _OPENMP
         #pragma omp parallel num_threads(eff_threads) if (n_tiles >= 2)
+#endif
         {
             std::vector<double> U(p_donors * TILE_W, 0.0);
+#ifdef _OPENMP
             #pragma omp for schedule(static)
+#endif
             for (size_t tile = 0; tile < n_tiles; ++tile) {
                 const size_t g0 = tile * TILE_W;
                 const size_t width = std::min<size_t>(TILE_W, g_features - g0);
@@ -3586,11 +3590,15 @@ int quickmaffs_exact_signflip_f64_isa(
         }
     } else {
         const size_t n_blocks = (max_flips + MC_BLOCK_SIZE - 1u) / MC_BLOCK_SIZE;
+#ifdef _OPENMP
         #pragma omp parallel num_threads(eff_threads) if (n_tiles >= 2)
+#endif
         {
             std::vector<double> U(p_donors * TILE_W, 0.0);
             std::vector<double> signs_blk;
+#ifdef _OPENMP
             #pragma omp for schedule(static)
+#endif
             for (size_t tile = 0; tile < n_tiles; ++tile) {
                 const size_t g0 = tile * TILE_W;
                 const size_t width = std::min<size_t>(TILE_W, g_features - g0);
@@ -3738,10 +3746,14 @@ int quickmaffs_exact_perm_2arm_f64_isa(
         const RevDoorPlan plan = build_revdoor_plan(n_samples, k_small, balanced, full_comb);
         const uint64_t mult = balanced ? 2ULL : 1ULL;
 
+#ifdef _OPENMP
         #pragma omp parallel num_threads(eff_threads) if (n_tiles >= 2)
+#endif
         {
             std::vector<double> U(n_samples * TILE_W, 0.0);
+#ifdef _OPENMP
             #pragma omp for schedule(static)
+#endif
             for (size_t tile = 0; tile < n_tiles; ++tile) {
                 const size_t g0 = tile * TILE_W;
                 const size_t width = std::min<size_t>(TILE_W, g_features - g0);
@@ -3784,12 +3796,16 @@ int quickmaffs_exact_perm_2arm_f64_isa(
         }
     } else {
         const size_t n_blocks = (max_perms + MC_BLOCK_SIZE - 1u) / MC_BLOCK_SIZE;
+#ifdef _OPENMP
         #pragma omp parallel num_threads(eff_threads) if (n_tiles >= 2)
+#endif
         {
             std::vector<double> U(n_samples * TILE_W, 0.0);
             std::vector<uint32_t> idx_blk;
             std::vector<uint32_t> perm_scratch;
+#ifdef _OPENMP
             #pragma omp for schedule(static)
+#endif
             for (size_t tile = 0; tile < n_tiles; ++tile) {
                 const size_t g0 = tile * TILE_W;
                 const size_t width = std::min<size_t>(TILE_W, g_features - g0);
@@ -3920,7 +3936,9 @@ int quickmaffs_spa_signflip_f64(
 #if QUICKMAFFS_EXACT_HAS_AVX512
     if (eff_isa == 2) {
         const size_t n_tiles = (g_features + 7u) / 8u;
+#ifdef _OPENMP
         #pragma omp parallel num_threads(eff_threads) if (n_tiles >= 4)
+#endif
         {
             // 64-byte aligned thread-local buffers for 8-wide AVX-512 SPA tiles
             std::vector<double> raw_buf(p_donors * 16u + 16u, 0.0);
@@ -3929,7 +3947,9 @@ int quickmaffs_spa_signflip_f64(
             double* X_buf = reinterpret_cast<double*>(aligned_addr);
             double* X2_buf = X_buf + p_donors * 8u;
 
+#ifdef _OPENMP
             #pragma omp for schedule(static)
+#endif
             for (size_t tile = 0; tile < n_tiles; ++tile) {
                 const size_t g0 = tile * 8u;
                 const size_t width = std::min<size_t>(8u, g_features - g0);
@@ -3949,11 +3969,15 @@ int quickmaffs_spa_signflip_f64(
     constexpr size_t SPA_TILE = 32u;
     const size_t n_tiles = (g_features + SPA_TILE - 1u) / SPA_TILE;
 
+#ifdef _OPENMP
     #pragma omp parallel num_threads(eff_threads) if (n_tiles >= 4)
+#endif
     {
         std::vector<double> tile_cols(SPA_TILE * p_donors, 0.0);
         std::vector<double> x_buf(p_donors, 0.0);
+#ifdef _OPENMP
         #pragma omp for schedule(static)
+#endif
         for (size_t tile = 0; tile < n_tiles; ++tile) {
             const size_t g0 = tile * SPA_TILE;
             const size_t width = std::min<size_t>(SPA_TILE, g_features - g0);
@@ -4011,7 +4035,9 @@ int quickmaffs_gh16_mnar_eval_f64(
     [[maybe_unused]] const int eff_threads = resolve_threads(n_threads);
     const double qnan = std::numeric_limits<double>::quiet_NaN();
 
+#ifdef _OPENMP
     #pragma omp parallel for schedule(static) num_threads(eff_threads) if (n_obs >= 256)
+#endif
     for (size_t i = 0; i < n_obs; ++i) {
         const double m_i = mu[i];
         const double s_i = sigma[i];
@@ -4128,7 +4154,9 @@ int quickmaffs_gh_mnar_newton_f64(
     const double inv_t2 = (null_only == 0) ? (1.0 / (tau_beta * tau_beta)) : 0.0;
     const double reg_eps = (null_only == 0) ? 1e-6 : 1e-8;
 
+#ifdef _OPENMP
     #pragma omp parallel num_threads(eff_threads) if (g_count >= 16 && eff_threads > 1)
+#endif
     {
         GhNewtonScratch sc;
         sc.obs.resize(n_runs);
@@ -4147,7 +4175,9 @@ int quickmaffs_gh_mnar_newton_f64(
         sc.qn_act.resize(n_runs * std::max<size_t>(r_null, 1));
         sc.x_full.resize(n_runs * (r_null + 1));
 
+#ifdef _OPENMP
         #pragma omp for schedule(dynamic, 8)
+#endif
         for (size_t g = 0; g < g_count; ++g) {
             const double* y_row = y_mat + g * n_runs;
             const double* sig_row = sigma_mat + g * n_runs;
@@ -4756,7 +4786,9 @@ int quickmaffs_gh_mnar_null_fisher_f64(
     const double y50_med = gh_median_vec(y50_copy);
     const double min_beta_safe = std::max(min_beta_all, 0.1);
 
+#ifdef _OPENMP
     #pragma omp parallel for schedule(dynamic, 32) num_threads(eff_threads) if (g_count >= 64 && eff_threads > 1)
+#endif
     for (size_t g = 0; g < g_count; ++g) {
         const double* y_row = y_mat + g * n_runs;
         const double sig0 = std::max(sigma0[g], 1e-2);

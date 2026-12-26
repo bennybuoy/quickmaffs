@@ -257,6 +257,12 @@ extern "C" int quickmaffs_huber_nnls_batch_f64(
     if (M == 0 || A == nullptr || B == nullptr || out_W == nullptr || out_R2 == nullptr) {
         return -1;
     }
+    if (K > std::numeric_limits<size_t>::max() / M ||
+        N > std::numeric_limits<size_t>::max() / M ||
+        K > std::numeric_limits<size_t>::max() / K ||
+        N > std::numeric_limits<size_t>::max() / K) {
+        return -1;
+    }
 
     // Pre-transpose and column-equilibrate A (M x K) -> At (K x M) with unit L2 column norms.
     // Eliminates normal-equations scale sensitivity across arbitrary column/problem scalings!
@@ -301,7 +307,8 @@ extern "C" int quickmaffs_huber_nnls_batch_f64(
         ? static_cast<int>(std::min<size_t>(n_threads, static_cast<size_t>(max_t)))
         : max_t;
     if (num_threads < 1) num_threads = 1;
-    const int max_useful = static_cast<int>(std::max<size_t>(1, (N + 31) / 32));
+    const size_t max_useful_sz = std::max<size_t>(1, (N / 32) + ((N % 32) ? 1 : 0));
+    const int max_useful = static_cast<int>(std::min<size_t>(max_useful_sz, static_cast<size_t>(max_t)));
     if (n_threads == 0 && num_threads > max_useful) {
         num_threads = max_useful;
     }
@@ -310,7 +317,7 @@ extern "C" int quickmaffs_huber_nnls_batch_f64(
 #endif
 
     // Cache-blocked transpose of B (M x N) -> Bt (N x M)
-    std::unique_ptr<double[]> Bt(new double[N * M]);
+    std::vector<double> Bt(N * M, 0.0);
     constexpr size_t TILE = 32;
 #ifdef _OPENMP
     #pragma omp parallel for num_threads(num_threads) schedule(static) collapse(2)
@@ -346,7 +353,7 @@ extern "C" int quickmaffs_huber_nnls_batch_f64(
         #pragma omp for schedule(static)
 #endif
         for (size_t s = 0; s < N; ++s) {
-            double* b_col = Bt.get() + s * M;
+            double* b_col = Bt.data() + s * M;
             bool all_fin = true;
             double sum_b = 0.0;
             double max_abs_b = 0.0;

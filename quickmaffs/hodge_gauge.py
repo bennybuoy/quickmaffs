@@ -7,13 +7,12 @@ Bayes shrinkage with **zero SciPy dependencies** (runs cleanly under
 
 Attribution
 -----------
-The Pairwise-Hodge signed-NB-deviance shift estimator, canonical donor ordering with
-Fibonacci expander strides, finite-rank-debiased ``G_eff / G`` and leverage-standardized
+The Pairwise-Hodge signed-NB-deviance shift estimator, canonical donor ordering, finite-rank-debiased ``G_eff / G`` and leverage-standardized
 ``kappa4_donor`` estimators, Stage B contrast-space spike-and-slab mode refinement, and
 asymmetric Student-t-equivalent scale-mixture NPMLE shrinkage are inspired by Alexander
 Tarashansky / OpenEvidence ``isocline`` (MIT License,
 https://github.com/openevidence/isocline). QuickMAFFS extends these methods with:
-  1. Multi-mode candidate enumeration + exact log-space spike-and-slab EM with
+  1. Multi-mode candidate enumeration + spike-and-slab EM with log-space tail evaluation with
      Laplace-integrated mode weights, unbiased smooth Gaussian-core mode-mass
      estimation (eliminating half-normal slab stealing of the null core), and a
      **Safe Modal-Ambiguity Guard** that detects approaching 50% compositional
@@ -224,13 +223,14 @@ def signal_free_kurtosis_and_geff(
     if nu < 2:
         return 0.0, 1.0
 
-    P_perp = np.eye(D, dtype=np.float64) - Q_w @ Q_w.T
-    P_perp = 0.5 * (P_perp + P_perp.T)
-    diag_p = np.maximum(np.diag(P_perp), 1e-6)
+    # Exact O(D * r) diagonal and O(D * G * r) projection without allocating a dense (D, D) P_perp
+    h_diag = np.sum(Q_w * Q_w, axis=1)
+    one_m_h = 1.0 - h_diag
+    diag_p = np.maximum(one_m_h, 1e-6)
 
     res_clean = np.where(np.isfinite(res_arr), res_arr, 0.0)
     Yw = res_clean * np.sqrt(w_safe)
-    R = P_perp @ Yw
+    R = Yw - Q_w @ (Q_w.T @ Yw)
     col_norms = np.linalg.norm(R, axis=0)
     valid = np.isfinite(col_norms) & (col_norms > 1e-10)
     Gv = int(np.count_nonzero(valid))
@@ -241,7 +241,11 @@ def signal_free_kurtosis_and_geff(
     E_unit = Rv / col_norms[valid][None, :]
 
     # 1. Exact permutation-invariant finite-rank-debiased G_eff / G
-    gram = E_unit @ E_unit.T
+    # ||E_unit E_unit^T||_F^2 == ||E_unit^T E_unit||_F^2; form the smaller Gram matrix
+    if D <= Gv:
+        gram = E_unit @ E_unit.T
+    else:
+        gram = E_unit.T @ E_unit
     frob2 = float(np.sum(gram * gram))
     if nu > 1 and Gv > 1:
         num = frob2 - float(Gv) - float(Gv) * float(Gv - 1) / float(nu)
@@ -257,11 +261,29 @@ def signal_free_kurtosis_and_geff(
     u4_mean = np.mean((U * U) ** 2, axis=0)
     gene_m4 = u4_mean / np.maximum(u2_mean * u2_mean, 1e-24)
 
-    C_corr = P_perp / np.sqrt(np.outer(diag_p, diag_p))
-    c_frob2 = float(np.sum(C_corr * C_corr))
+    # Exact O(D * r^2) Frobenius norm of C_corr = P_perp / sqrt(outer(diag_p, diag_p))
+    Q_tilde = Q_w / np.sqrt(diag_p)[:, None]
+    Sq = Q_tilde.T @ Q_tilde  # (r, r)
+    c_off_sq = max(float(np.sum(Sq * Sq)) - float(np.sum((h_diag / diag_p) ** 2)), 0.0)
+    c_frob2 = float(np.sum((one_m_h / diag_p) ** 2)) + c_off_sq
     d2 = float(D * D)
     m4_gauss = 3.0 * d2 / (d2 + 2.0 * c_frob2)
-    c4_bar = max(float(np.mean(np.sum(P_perp ** 4, axis=1) / (diag_p * diag_p))), 1e-6)
+
+    # Exact row-wise sum_j P_perp[i, j]^4 without allocating a full (D, D) matrix when D is large
+    if D <= 2048:
+        P_perp = np.eye(D, dtype=np.float64) - Q_w @ Q_w.T
+        P_perp = 0.5 * (P_perp + P_perp.T)
+        c4_rows = np.sum(P_perp ** 4, axis=1)
+    else:
+        c4_rows = np.empty(D, dtype=np.float64)
+        blk = 256
+        for i0 in range(0, D, blk):
+            i1 = min(i0 + blk, D)
+            P_blk = -(Q_w[i0:i1] @ Q_w.T)
+            idx_loc = np.arange(i1 - i0)
+            P_blk[idx_loc, idx_loc + i0] += 1.0
+            c4_rows[i0:i1] = np.sum(P_blk ** 4, axis=1)
+    c4_bar = max(float(np.mean(c4_rows / (diag_p * diag_p))), 1e-6)
 
     cap_hi = float(np.quantile(gene_m4, 0.98))
     m4_obs = float(np.mean(np.minimum(gene_m4, cap_hi)))
@@ -288,9 +310,9 @@ def pairwise_hodge_gauge(
 ) -> dict[str, object]:
     """Overdispersed Pairwise-Hodge compositional gauge with donor-shared sandwich covariance.
 
-    Uses canonical donor ordering ``(L_d, sum C^2, max C)`` (exact sample- and
-    gene-permutation invariance) and Fibonacci expander strides
-    ``(1, 2, 3, 5, 8, 13, D // 2)`` solved via weighted Hodge Laplacian pseudoinverse.
+    All active pairs through 32 rows. Above that, each donor is compared with
+    the pooled counts of all other donors. The star has linear edge work and
+    a closed-form centred solution. The returned covariance is still dense.
 
     Returns
     -------
@@ -298,6 +320,44 @@ def pairwise_hodge_gauge(
         ``{"gamma", "Sigma_gamma", "pair_pi0_median", "pair_asym_median",
         "pair_pi0_q25", "pair_asym_max", "n_pairs"}``.
     """
+    return _run_panels([_hodge_steps(C_dg, L_d, kappa_d, phi_dg, geff_ratio=geff_ratio, dense=True)],
+                       n_threads, use_native)[0]
+
+
+def _run_panels(panels, n_threads, use_native):
+    """Advance independent fits together at Hodge, initial GLM and optional refit barriers."""
+    from .native_backend import _manifold_nb_batch
+
+    results = [None] * len(panels)
+    pending = dict.fromkeys(range(len(panels)))
+    while pending:
+        shifts, fits = {}, {}
+        for i, value in pending.items():
+            try:
+                kind, job = panels[i].send(value)
+            except StopIteration as done:
+                results[i] = done.value
+                continue
+            (shifts if kind == "shift" else fits)[i] = job
+        pending = {}
+        if shifts:
+            # Disjoint union of ragged graphs in one native OpenMP edge loop.
+            counts, libs, scales, phi, edges = zip(*shifts.values())
+            starts = np.cumsum([0] + [len(x) for x in libs[:-1]])
+            pairs = np.concatenate([e + start for e, start in zip(edges, starts)])
+            batch = pairwise_hodge_shifts(
+                *(np.concatenate(x) for x in (counts, libs, scales, phi)), pairs,
+                max_iter=40, n_threads=n_threads, use_native=use_native)
+            start = 0
+            for i, e in zip(shifts, edges):
+                pending[i] = {key: arr[start:start+len(e)] for key, arr in batch.items()}
+                start += len(e)
+        if fits:
+            pending.update(zip(fits, _manifold_nb_batch(list(fits.values()))))
+    return results
+
+
+def _hodge_steps(C_dg, L_d, kappa_d, phi_dg, *, geff_ratio=1.0, dense=False):
     C_arr = np.asarray(C_dg, dtype=np.float64)
     L_arr = np.asarray(L_d, dtype=np.float64).reshape(-1)
     k_arr = np.asarray(kappa_d, dtype=np.float64).reshape(-1)
@@ -309,7 +369,7 @@ def pairwise_hodge_gauge(
     if Da <= 1 or G == 0:
         return {
             "gamma": np.zeros(D, dtype=np.float64),
-            "Sigma_gamma": np.zeros((D, D), dtype=np.float64),
+            **({"Sigma_gamma": np.zeros((D, D))} if dense else {"_v_donor": np.zeros(D)}),
             "pair_pi0_median": 1.0,
             "pair_asym_median": 0.0,
             "pair_pi0_q25": 1.0,
@@ -317,89 +377,116 @@ def pairwise_hodge_gauge(
             "n_pairs": 0,
         }
 
-    # Canonical donor signature ordering -> exact donor- and gene-permutation invariance
-    sig_l = L_arr[active_d]
-    sig_q = np.sum(C_arr[active_d] ** 2, axis=1)
-    sig_m = np.max(C_arr[active_d], axis=1)
-    active_ord = active_d[np.lexsort((sig_m, sig_q, sig_l))]
+    phi_arr = np.broadcast_to(phi_arr, C_arr.shape)
+    if L_arr.size != D or k_arr.size != D:
+        raise ValueError("Hodge exposure and scale must match donor count")
+    # Resolve equal signatures by sorted gene content. For the star, raw
+    # content is a final tie-breaker only for deterministic pool summation.
+    sig = np.c_[L_arr[active_d], np.sum(C_arr[active_d]**2, axis=1),
+                C_arr[active_d].max(axis=1), k_arr[active_d]]
+    order = np.lexsort(sig[:, ::-1].T)
+    active_ord = active_d[order]
+    ties = np.flatnonzero(np.all(np.diff(sig[order], axis=0) == 0, axis=1))
+    ambiguous, copies = [], []
 
-    strides = sorted({s for s in (1, 2, 3, 5, 8, 13, max(1, Da // 2)) if s < Da})
-    pairs_local: list[tuple[int, int]] = []
-    seen: set[tuple[int, int]] = set()
-    for i in range(Da):
-        for s in strides:
-            j = (i + s) % Da
-            if i != j:
-                a, b = (i, j) if i < j else (j, i)
-                if (a, b) not in seen:
-                    seen.add((a, b))
-                    pairs_local.append((a, b))
+    def signature(i):
+        ix = np.lexsort((phi_arr[i], C_arr[i]))
+        return C_arr[i, ix].tobytes(), phi_arr[i, ix].tobytes()
 
-    pairs_global = np.array(
-        [[int(active_ord[i]), int(active_ord[j])] for i, j in pairs_local],
-        dtype=np.int32,
-    )
-    shift_res = pairwise_hodge_shifts(
-        C_arr,
-        L_arr,
-        k_arr,
-        phi_arr,
-        pairs_global,
-        max_iter=40,
-        n_threads=n_threads,
-        use_native=use_native,
-    )
+    for block in np.split(ties, np.flatnonzero(np.diff(ties) > 1)+1):
+        if not block.size:
+            continue
+        sl = slice(block[0], block[-1]+2)
+        rows = active_ord[sl]
+        if np.all(C_arr[rows] == C_arr[rows[0]]) and np.all(phi_arr[rows] == phi_arr[rows[0]]):
+            copies.append(sl)
+            continue
+        keys = {i: (signature(i), C_arr[i].tobytes(), phi_arr[i].tobytes()) for i in rows}
+        active_ord[sl] = sorted(rows, key=keys.get)
+        for i in range(sl.start, sl.stop):
+            if i > sl.start and keys[active_ord[i]] == keys[active_ord[i-1]]:
+                if copies and copies[-1].stop == i:
+                    copies[-1] = slice(copies[-1].start, i+1)
+                else:
+                    copies.append(slice(i-1, i+1))
+            if Da <= 32:
+                for j in range(i+1, sl.stop):
+                    if keys[active_ord[i]][0] == keys[active_ord[j]][0]:
+                        ambiguous.append((i, j))
+    C, L, k, phi = (v[active_ord] for v in (C_arr, L_arr, k_arr, phi_arr))
+    if Da <= 32:
+        edges = np.column_stack(np.triu_indices(Da, 1))
+    else:
+        # The variance of a sum has linear shot noise and quadratic NB terms.
+        # Pool the latter with squared library weights under a common rate.
+        def others(x):
+            # Avoid subtracting two nearly equal totals for a mega-donor.
+            result = np.zeros_like(x)
+            result[1:] = np.cumsum(x[:-1], axis=0)
+            result[:-1] += np.cumsum(x[:0:-1], axis=0)[::-1]
+            return result
+        ref_L = others(L)
+        share = L / (L + ref_L)
+        ref_k = others(k*L) / np.maximum(ref_L, 1e-30)
+        ref_phi = others(phi * L[:, None]**2) / np.maximum(ref_L[:, None]**2, 1e-30)
+        C, L = np.vstack((C, others(C))), np.r_[L, ref_L]
+        k, phi = np.r_[k, ref_k], np.vstack((phi, ref_phi))
+        edges = np.column_stack((np.arange(Da), Da + np.arange(Da)))
+    shift_res = yield "shift", (C, L, k, phi, edges)
     deltas = shift_res["deltas"]
     curvs = shift_res["curvs"]
     pi0_pairs = shift_res["pi0"]
     asym_pairs = shift_res["asym"]
 
     geff_c = max(float(geff_ratio), 1e-4)
-    L_mat = np.zeros((Da, Da), dtype=np.float64)
-    rhs = np.zeros(Da, dtype=np.float64)
-    inv_I_sum = np.zeros(Da, dtype=np.float64)
-    deg_d = np.zeros(Da, dtype=np.float64)
-
-    for idx, (i, j) in enumerate(pairs_local):
-        I_eff = max(float(curvs[idx]) * geff_c, 1e-8)
-        d_ij = float(deltas[idx])
-        L_mat[i, i] += I_eff
-        L_mat[j, j] += I_eff
-        L_mat[i, j] -= I_eff
-        L_mat[j, i] -= I_eff
-        rhs[i] += I_eff * d_ij
-        rhs[j] -= I_eff * d_ij
-        v_half = 0.5 / I_eff
-        inv_I_sum[i] += v_half
-        inv_I_sum[j] += v_half
-        deg_d[i] += 1.0
-        deg_d[j] += 1.0
-
-    ones = np.ones((Da, 1), dtype=np.float64) / math.sqrt(float(Da))
-    P_orth = np.eye(Da, dtype=np.float64) - ones @ ones.T
-    L_pinv = P_orth @ np.linalg.pinv(L_mat, rcond=1e-10) @ P_orth
-    gamma_a = L_pinv @ rhs
-    gamma_a -= float(np.mean(gamma_a))
-
-    # Exact degree-invariant donor-shared sandwich covariance: P_orth diag(v_donor) P_orth
-    v_donor = inv_I_sum / np.maximum(deg_d, 1.0)
-    Sigma_a = P_orth @ (v_donor[:, None] * P_orth)
-    Sigma_a = 0.5 * (Sigma_a + Sigma_a.T)
-
+    precision = np.maximum(curvs * geff_c, 1e-8)
+    if Da <= 32:
+        i, j = edges.T
+        # A pair with identical marginal signatures has no canonical
+        # orientation. Symmetrise its vote to avoid arbitrary mode flips.
+        for left, right in ambiguous:
+            deltas[(i == left) & (j == right)] = 0.
+        lap = np.zeros((Da, Da))
+        lap[i, j] = lap[j, i] = -precision
+        np.fill_diagonal(lap, -lap.sum(axis=1))
+        w = precision * deltas
+        rhs = np.bincount(i, w, Da) - np.bincount(j, w, Da)
+        gamma_a = np.linalg.pinv(lap, rcond=1e-10, hermitian=True) @ rhs
+        half = .5 / precision
+        v_donor = (np.bincount(i, half, Da) + np.bincount(j, half, Da)) / (Da - 1)
+    else:
+        # Each edge compares one donor with a much more precise reference.
+        # Convert each leave-one-out log rate ratio to the same inclusive
+        # reference: r_i / r_all = exp(delta) / (1-w_i+w_i exp(delta)).
+        gamma_a = deltas - np.log1p(share * np.expm1(deltas))
+        v_donor = 1. / precision
+    for sl in copies:
+        gamma_a[sl] = gamma_a[sl].mean()
+        v_donor[sl] = v_donor[sl].mean()
+    gamma_a -= gamma_a.mean()
     gamma = np.zeros(D, dtype=np.float64)
-    Sigma = np.zeros((D, D), dtype=np.float64)
     gamma[active_ord] = gamma_a
-    Sigma[np.ix_(active_ord, active_ord)] = Sigma_a
+    if dense:
+        # Public API exposes P diag(v) P. Manifold calls contract it in
+        # factored form and never allocate a D x D covariance.
+        sigma = np.zeros((D, D), dtype=np.float64)
+        sigma[np.ix_(active_ord, active_ord)] = (
+            np.diag(v_donor) + (v_donor.mean() - (v_donor[:, None] + v_donor)) / Da)
+        covariance = {"Sigma_gamma": sigma}
+    else:
+        variance = np.zeros(D)
+        variance[active_ord] = v_donor
+        covariance = {"_v_donor": variance}
 
     abs_asym = np.abs(asym_pairs)
     return {
         "gamma": gamma,
-        "Sigma_gamma": Sigma,
+        **covariance,
         "pair_pi0_median": float(np.median(pi0_pairs)) if pi0_pairs.size else 1.0,
         "pair_asym_median": float(np.median(abs_asym)) if abs_asym.size else 0.0,
         "pair_pi0_q25": float(np.quantile(pi0_pairs, 0.25)) if pi0_pairs.size else 1.0,
         "pair_asym_max": float(np.max(abs_asym)) if abs_asym.size else 0.0,
-        "n_pairs": len(pairs_local),
+        "n_pairs": len(edges),
     }
 
 
@@ -575,8 +662,18 @@ def _stage_b_loglik_and_resp(
     pi0: float,
     pi_pos: np.ndarray,
     pi_neg: np.ndarray,
+    *, use_native: bool = True,
 ) -> tuple[float, np.ndarray, np.ndarray, np.ndarray]:
-    """Exact log-space spike-and-slab mixture log-likelihood and responsibilities."""
+    """Spike-and-slab log likelihood and responsibilities with log-space tail handling.
+
+    The native kernel interpolates signed slab densities near the centre.
+    The NumPy reference evaluates the full mixture in log space.
+    """
+    if use_native:
+        from .manifold_backend import _stage_b_native
+        result = _stage_b_native(bv, sv, sv, _STAGE_B_SLAB_VARS, 0, delta, pi0, pi_pos, pi_neg)
+        if result is not None:
+            return result
     z = (bv + delta) / sv
     z2 = z * z
     vt = 1.0 + _STAGE_B_SLAB_VARS
@@ -631,16 +728,23 @@ def _stage_b_em_from_init(
     delta_init: float,
     *,
     max_iter: int = 35,
+    use_native: bool = True,
 ) -> dict[str, object]:
-    """Run exact log-space Stage B EM from one starting shift and evaluate observed curvature."""
+    """Run Stage B EM from one starting shift and evaluate observed curvature."""
     K = _STAGE_B_SLAB_VARS.size
     delta = float(delta_init)
     pi0 = 0.65
     pi_pos = np.full(K, 0.35 / float(2 * K), dtype=np.float64)
     pi_neg = np.full(K, 0.35 / float(2 * K), dtype=np.float64)
 
+    if use_native and max_iter > 0:
+        from .manifold_backend import _stage_b_native
+        result = _stage_b_native(bv, sv, inv_s2, _STAGE_B_SLAB_VARS, max_iter, delta, pi0, pi_pos, pi_neg)
+        if result is not None:
+            delta, pi0, pi_pos, pi_neg = result
+            max_iter = 0
     for _ in range(max_iter):
-        _, r0, r_pos, r_neg = _stage_b_loglik_and_resp(bv, sv, delta, pi0, pi_pos, pi_neg)
+        _, r0, r_pos, r_neg = _stage_b_loglik_and_resp(bv, sv, delta, pi0, pi_pos, pi_neg, use_native=use_native)
         pi0_new = float(np.clip(float(np.mean(r0)), 0.05, 0.999))
         pi_pos_new = np.maximum(np.mean(r_pos, axis=0), 1e-5)
         pi_neg_new = np.maximum(np.mean(r_neg, axis=0), 1e-5)
@@ -686,14 +790,14 @@ def _stage_b_em_from_init(
         delta = delta_sym
 
     # Final evaluation AT converged (delta, pi) — never stale!
-    ll, r0, r_pos, r_neg = _stage_b_loglik_and_resp(bv, sv, delta, pi0, pi_pos, pi_neg)
+    ll, r0, r_pos, r_neg = _stage_b_loglik_and_resp(bv, sv, delta, pi0, pi_pos, pi_neg, use_native=use_native)
     curv_work = float(np.sum(r0 * inv_s2))
     pi0_core, asym_core = _core_mass_and_asym(bv, sv, delta)
 
     # Observed log-likelihood curvature I_obs = -d^2 ell / d delta^2 via central difference
     eps_d = max(1e-4, 0.02 * float(np.median(sv)))
-    ll_p, _, _, _ = _stage_b_loglik_and_resp(bv, sv, delta + eps_d, pi0, pi_pos, pi_neg)
-    ll_m, _, _, _ = _stage_b_loglik_and_resp(bv, sv, delta - eps_d, pi0, pi_pos, pi_neg)
+    ll_p, _, _, _ = _stage_b_loglik_and_resp(bv, sv, delta + eps_d, pi0, pi_pos, pi_neg, use_native=use_native)
+    ll_m, _, _, _ = _stage_b_loglik_and_resp(bv, sv, delta - eps_d, pi0, pi_pos, pi_neg, use_native=use_native)
     curv_obs = -(ll_p - 2.0 * ll + ll_m) / (eps_d * eps_d)
     is_local_max = (ll_p <= ll + 1e-7) and (ll_m <= ll + 1e-7) and (curv_obs > 0.0)
     info = max(curv_obs, 0.1 * curv_work, 1e-6) if is_local_max else max(curv_work, 1e-6)
@@ -721,6 +825,7 @@ def safe_contrast_mode_refinement(
     *,
     x1_span: float = 1.0,
     pair_pi0_median: float = 1.0,
+    use_native: bool = True,
 ) -> dict[str, object]:
     """Stage B contrast-space compositional mode refinement with Safe Modal-Ambiguity Guard.
 
@@ -812,7 +917,7 @@ def safe_contrast_mode_refinement(
             inits.append(d0)
 
     # 2. Optimize each candidate start and deduplicate converged modes
-    converged = [_stage_b_em_from_init(bv, sv, inv_s2, d0) for d0 in inits]
+    converged = [_stage_b_em_from_init(bv, sv, inv_s2, d0, use_native=use_native) for d0 in inits]
     merge_tol = max(0.10, 0.4 * sv_med)
     # Sort descending by unbiased core mass then log-likelihood
     converged.sort(key=lambda m: (float(m["pi0"]), float(m["ll"])), reverse=True)

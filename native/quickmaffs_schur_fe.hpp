@@ -1012,6 +1012,7 @@ struct SchurFeDesign {
 
         const size_t ns = static_cast<size_t>(n_in);
         const size_t fs = static_cast<size_t>(f_in);
+        if (ns > std::numeric_limits<size_t>::max() / fs) return false;
 
         // Reject any non-finite entry in X_in so caller falls back safely.
         for (size_t idx = 0; idx < ns * fs; ++idx) {
@@ -3017,9 +3018,15 @@ struct SchurFeWorkspace {
 
         // Case 3: Zero-block-deflated exact spectral fallback on (r1 + n_nz_b) x (r1 + n_nz_b) H_+.
         pinv_used_dense_fallback = true;
-        const int sub_m = r1 + n_nz_b;
+        const size_t sms = static_cast<size_t>(r1) + static_cast<size_t>(n_nz_b);
+        if (sms > static_cast<size_t>(std::numeric_limits<int>::max()) ||
+            (sms > 0 && sms > std::numeric_limits<size_t>::max() / sms)) {
+            pinv_rank = 0;
+            pinv_sub_m = 0;
+            return;
+        }
+        const int sub_m = static_cast<int>(sms);
         pinv_sub_m = sub_m;
-        const size_t sms = static_cast<size_t>(sub_m);
 
         if (pinv_dense_H.size() < sms * sms) {
             pinv_dense_H.resize(sms * sms);

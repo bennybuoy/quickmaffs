@@ -17,7 +17,7 @@ sys.modules["scipy"] = None
 import quickmaffs
 import quickmaffs.plugins as plugins
 
-assert quickmaffs.__version__ == "1.0.0", quickmaffs.__version__
+assert quickmaffs.__version__ == "1.1.0", quickmaffs.__version__
 expected_top = [
     # Spec 08.2 Multiome
     "find_cis_peak_gene_pairs",
@@ -84,10 +84,10 @@ def test_verify_all_receipts_harness_passes() -> None:
     summary = json.loads(proc.stdout)
     assert summary["status"] == "PASS"
     assert summary["quickmaffs_version"] == _qm.__version__
-    assert summary["quickmaffs_version"] == "1.0.0"
-    assert summary["checks_passed"] == 14
-    assert summary["checks_total"] == 14
-    assert summary["receipts_passed"] == 12
-    assert summary["receipts_total"] == 12
-    assert summary["native_build"]["libs_present"] == 7
-    assert summary["quickmaffs_verify"]["gates_passed"] >= 18
+    assert summary["quickmaffs_version"] == "1.1.0"
+    assert summary["checks_passed"] == 18
+    assert summary["checks_total"] == 18
+    assert summary["receipts_passed"] == 16
+    assert summary["receipts_total"] == 16
+    assert summary["native_build"]["libs_present"] == 16
+    assert summary["quickmaffs_verify"]["gates_passed"] >= 21

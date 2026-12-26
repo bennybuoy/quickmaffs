@@ -139,6 +139,8 @@ class FeatureMathReceipt:
     mu_scale_shift: float | None = None
     lfc_threshold: float | None = None
     scale_boundary_guarded: bool = False
+    eb_mode: str | None = None
+    eb_sample: tuple | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -163,6 +165,7 @@ class FeatureMathReceipt:
                 "df": _json_float(self.df),
                 "df_residual": _json_float(self.df_residual),
                 "df_prior": _json_float(self.df_prior),
+                "eb_mode": self.eb_mode,
                 "p_param": _json_float(self.p_param),
                 "p_exact": _json_float(self.p_exact),
                 "p_mid": _json_float(self.p_mid),
@@ -607,6 +610,191 @@ def render_replay_python(receipt: FeatureMathReceipt) -> str:
     return "\n".join(lines)
 
 
+# The receipt starts at the variance ratios. Refit both robust priors in R,
+# independently of QuickMAFFS and limma. The GL rule is the eigensystem of
+# the Legendre Jacobi matrix, with the two clipped tails added as atoms.
+_ROBUST_EB_R = r"""
+# robust_two_sided empirical Bayes, conditional on the fitted variance ratios
+j <- 1:63
+J <- matrix(0, 64, 64)
+J[cbind(j, j+1)] <- j / sqrt(4*j*j-1)
+gl <- eigen(J + t(J), symmetric=TRUE)
+moments <- function(d, d0) {
+  limits <- log(qf(c(.05, .9), d, d0))
+  if (is.finite(d0)) {
+    bound <- log(d0/d) + qlogis(c(1e-15, 1-1e-15))
+    limits <- pmax(bound[1], pmin(bound[2], limits))
+  }
+  z <- mean(limits) + diff(limits) * gl$values / 2
+  w <- diff(limits) * gl$vectors[1,]^2 * exp(z) * df(exp(z), d, d0)
+  z <- c(z, limits)
+  w <- c(w, .05, .1)
+  m <- sum(z*w)
+  c(m, sum(w*(z-m)^2))
+}
+robust_prior <- function(x, d, target, grid) {
+  n <- length(x)
+  d <- pmax(d, 1)
+  cap <- function(z) max(.01, min(100, z))
+  if (median(x) <= 0) return(c(50, 1))
+  x <- pmax(x, median(x)*1e-12)
+  e <- log(x) - digamma(d/2) + log(d/2)
+  excess <- var(e) - mean(trigamma(d/2))
+  d0 <- Inf
+  s0 <- cap(exp(mean(e)))
+  if (excess > 2e-6) {
+    lo <- log(1e-3)
+    hi <- log(1e6)
+    for (step in 1:48) {
+      mid <- (lo+hi)/2
+      if (trigamma(exp(mid)/2) > excess) lo <- mid else hi <- mid
+    }
+    d0 <- exp((lo+hi)/2)
+    s0 <- cap(exp(mean(e) + digamma(d0/2) - log(d0/2)))
+  }
+  D <- max(d)
+  if (n >= 10) {
+    # Map heterogeneous residual df on the fitted log-F interpolation grid.
+    if (D-min(d) > 1e-6*D) {
+      ix <- which(d < D-1e-9)
+      u <- pf(x[ix]/s0, d[ix], d0, lower.tail=FALSE)
+      l <- seq(grid[1], grid[2], length.out=256)
+      v <- pf(exp(l), D, d0, lower.tail=FALSE)
+      upper <- u <= .5
+      mapped <- numeric(length(ix))
+      mapped[upper] <- approx(log(pmax(rev(v), 1e-300)), rev(l),
+                               log(u[upper]), rule=2, ties=max)$y
+      mapped[!upper] <- approx(log(pmax(1-v, 1e-300)), l,
+                                log(1-u[!upper]), rule=2, ties=max)$y
+      tail <- u < min(v)
+      if (any(tail)) {
+        it <- ix[tail]
+        lp <- pf(x[it]/s0, d[it], d0, lower.tail=FALSE, log.p=TRUE)
+        mapped[tail] <- log(qf(lp, D, d0, lower.tail=FALSE, log.p=TRUE))
+      }
+      x[ix] <- exp(mapped)*s0
+    }
+    z <- log(x)
+    cuts <- quantile(z, c(.05,.9))
+    zw <- pmax(cuts[1], pmin(cuts[2], z))
+    v <- var(zw)
+    if (v <= moments(D, Inf)[2]) {
+      d0 <- Inf
+    } else {
+      lo <- if (is.finite(d0)) d0/(1+d0) else 1e-4/(1+1e-4)
+      hi <- 1-1e-10
+      if (v >= moments(D, lo/(1-lo))[2]) hi <- lo
+      for (step in 1:42) {
+        mid <- (lo+hi)/2
+        if (moments(D, mid/(1-mid))[2] > v) lo <- mid else hi <- mid
+      }
+      d0 <- (lo+hi)/(2-lo-hi)
+    }
+    centre <- mean(zw)-moments(D, d0)[1]
+    s0 <- cap(exp(centre))
+    f <- exp(z-centre)
+    o <- order(f)
+    block <- integer(n)
+    start <- 1L
+    for (i in seq_len(n)) {
+      base <- f[o[start]]
+      if (abs(f[o[i]]-base) > 1e-12*max(1, base)) start <- i
+      block[o[i]] <- start
+    }
+    lp <- pf(f, D, d0, lower.tail=FALSE, log.p=TRUE)
+    prob <- exp(pmin(0, lp-log((n-rank(block)+.5)/n)))
+    desc <- order(-f)
+    if (is.infinite(d0)) {
+      prior <- ifelse(prob < 1, prob*n*D, Inf)
+      prior[desc] <- cummax(prior[desc])
+      prior <- ave(prior, block, FUN=min)
+    } else {
+      outlier <- 0
+      if (min(lp) >= -1e12 && min(lp) < 0) {
+        outlier <- max(1e-6, log(.5)*d0/min(lp))
+        tail <- pf(max(f), D, outlier, lower.tail=FALSE, log.p=TRUE)
+        if (is.finite(tail) && tail < -1e-12) outlier <- log(.5)*outlier/tail
+      }
+      raw <- (prob*d0 + (1-prob)*outlier)[desc]
+      running <- cumsum(raw)/seq_len(n)
+      k <- which.min(running)
+      raw[seq_len(k)] <- running[k]
+      prior <- numeric(n)
+      prior[desc] <- cummax(raw)
+      prior <- ave(prior, block, FUN=mean)
+    }
+  } else prior <- rep(d0, n)
+  weight <- if (target < 0) 0 else if (target == 0) d0 else prior[target]
+  c(min(weight, 50), s0)
+}
+"""
+
+
+def _eb_sample(ratio, df, mask, index, upper):
+    """Capture the training sample, target membership and interpolation endpoints."""
+    from .huber_nb import _qf_scalar, smyth_eb_parameters
+
+    x = ratio[mask]
+    d = np.maximum(np.broadcast_to(df, mask.shape)[mask], 1.)
+    target = int(mask[:index+1].sum()) if mask[index] else (-1 if ratio[index] >= upper else 0)
+    grid = ()
+    if len(x) >= 10 and np.ptp(d) > 1e-6 * d.max() and np.median(x) > 0:
+        d0, _, infinite = smyth_eb_parameters(np.maximum(x, np.median(x)*1e-12), d)
+        d0 = math.inf if infinite else d0
+        grid = (math.log(max(_qf_scalar(1e-12, d.max(), d0), 1e-30)),
+                math.log(max(_qf_scalar(1-1e-12, d.max(), d0), 1e-20)))
+    return tuple(map(float, x)), tuple(map(float, d)), target, grid
+
+
+def _bulk_eb_sample(data, gene, se):
+    if data is None:
+        return None
+    rows = data.get("rows")
+    i = gene if rows is None else int(np.searchsorted(rows, gene))
+    if rows is not None and (i >= len(rows) or rows[i] != gene):
+        return None
+    if "layouts" in data:
+        data = data["layouts"].get(i)
+    if data is None or not data["apply"][i]:
+        return None
+    contrast = _eb_sample(data["ratio"], data["df"], data["fit"], i, 1e3)
+    residual = None
+    if "log_inputs" in data:
+        residual = _eb_sample(*data["log_inputs"], i, 1e4)
+    local = None
+    if data["strata"] is not None:
+        train = data["fit"] & (data["strata"] == data["strata"][i])
+        if train.sum() >= 2 and not np.array_equal(train, data["fit"]):
+            local = _eb_sample(data["ratio"], data["df"], train, i, 1e3)
+    return (contrast, residual, local, float(data["df"][i]), float(data["var"][i]),
+            float(data["model"][i]), float(data["floor"][i]), float(data["units"]), se)
+
+
+def _render_robust_eb_r(receipt):
+    if receipt.eb_sample is None:
+        return ""
+    contrast, residual, local, df_raw, raw, model, floor, units, se = receipt.eb_sample
+    lines = [_ROBUST_EB_R]
+    for name, sample in (("contrast", contrast), ("residual", residual), ("stratum", local)):
+        if sample is None:
+            continue
+        ratios, dfs, target, grid = sample
+        lines.append(f"{name} <- robust_prior({_fmt_r_float_list(ratios)},\n"
+                     f"  {_fmt_r_float_list(dfs)}, {int(target)}, {_fmt_r_float_list(grid)})")
+    lines.append("df_prior <- min(contrast[1], residual[1])" if residual else "df_prior <- contrast[1]")
+    lines.append("s0 <- stratum[2]" if local else "s0 <- contrast[2]")
+    lines.extend([
+        f"df_post <- {df_raw:.17g} + df_prior",
+        f"v_post <- ({df_raw:.17g} * {raw:.17g} + df_prior * s0 * {model:.17g}) / df_post",
+        f"se_comp <- sqrt(max(1e-18, {floor:.17g}, v_post)) * {units:.17g}",
+        f"stopifnot(isTRUE(all.equal(se_comp, {se:.17g}, tolerance=1e-6)))",
+        'cat(sprintf("se_comp=%.15g\\n", se_comp))',
+        f"stopifnot(isTRUE(all.equal(df_post, {receipt.df:.17g}, tolerance=1e-6)))",
+        'cat(sprintf("df_prior=%.15g df_post=%.15g\\n", df_prior, df_post))',
+    ])
+    return "\n".join(lines) + "\n"
+
+
 def render_replay_r(receipt: FeatureMathReceipt) -> str:
     """Render a copy-pasteable base-R replay snippet (zero external R packages).
 
@@ -672,7 +860,7 @@ def render_replay_r(receipt: FeatureMathReceipt) -> str:
                         'cat(sprintf("stat=%.15g diff=%.15g mc_draws_r=%d p_mc_r=%.15g\\n", stat, diff_obs, B_r, p_mc_r))',
                     ]
                 )
-            return "\n".join(lines)
+            return _render_robust_eb_r(receipt) + "\n".join(lines)
 
         if receipt.is_exact:
             lines.extend(
@@ -699,7 +887,7 @@ def render_replay_r(receipt: FeatureMathReceipt) -> str:
                     'cat(sprintf("stat=%.15g diff=%.15g mc_draws_r=%d p_mc_r=%.15g\\n", stat, diff_obs, B_r, p_mc_r))',
                 ]
             )
-        return "\n".join(lines)
+        return _render_robust_eb_r(receipt) + "\n".join(lines)
 
     lines = [
         f"s <- {scores_r}",
@@ -820,7 +1008,7 @@ def render_replay_r(receipt: FeatureMathReceipt) -> str:
         lines.append(
             f'cat(sprintf("stat=%.15g mc_draws=%d p_spa=%.15g\\n", stat, {int(receipt.n_total)}L, p_spa))'
         )
-    return "\n".join(lines)
+    return _render_robust_eb_r(receipt) + "\n".join(lines)
 
 
 # ---------------------------------------------------------------------------
@@ -838,6 +1026,8 @@ def generate_feature_receipt(
     df: float | None = None,
     df_residual: float | None = None,
     df_prior: float | None = None,
+    eb_mode: str | None = None,
+    eb_sample: tuple | None = None,
     p_param: float | None = None,
     q_val: float | None = None,
     rv_cr2: float | None = None,
@@ -1197,6 +1387,7 @@ def generate_feature_receipt(
         skew_warning=skew_warn_val,
         df_residual=df_res_opt,
         df_prior=df_pri_opt,
+        eb_mode=eb_mode, eb_sample=eb_sample,
         gamma_star=gs_opt,
         gamma_scale=gsc_opt,
         exact_valid=exact_valid_opt,
@@ -1253,6 +1444,7 @@ def generate_feature_receipt(
         skew_warning=draft.skew_warning,
         df_residual=draft.df_residual,
         df_prior=draft.df_prior,
+        eb_mode=draft.eb_mode, eb_sample=draft.eb_sample,
         gamma_star=draft.gamma_star,
         gamma_scale=draft.gamma_scale,
         exact_valid=draft.exact_valid,
@@ -2987,6 +3179,8 @@ def generate_bulk_feature_receipt(
         df=df_eff_g,
         df_residual=df_res_val,
         df_prior=df_prior_val,
+        eb_mode=meta.get("eb_mode"),
+        eb_sample=_bulk_eb_sample(fit.get("_eb_replay"), g_idx, se_fit_g) if testable_g else None,
         p_param=p_param_use,
         q_val=q_val_use,
         rv_cr2=rv_cr2_val,
